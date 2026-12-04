@@ -8,7 +8,7 @@ const props = defineProps({
 
 const emit = defineEmits(['update:modelValue', 'scanned'])
 
-const scannerDivId = 'reader'
+const scannerDivId = `reader-${Math.random().toString(36).slice(2, 9)}`
 const nativeInputRef = ref(null)
 
 // États d'analyse photo

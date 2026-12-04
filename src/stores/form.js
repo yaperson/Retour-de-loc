@@ -1,53 +1,36 @@
 import { defineStore } from 'pinia'
 import { ref, watch, computed } from 'vue'
 import localforage from 'localforage'
+import { useConfigStore } from './config'
 
 export const useFormStore = defineStore('form', () => {
-  const currentDraftId = ref(Date.now().toString()) // Identifiant unique pour le brouillon en cours
-  const draftsList = ref([]) // Liste des brouillons enregistrés
+  const configStore = useConfigStore()
 
-  // Questions statiques utilisées à la fois dans le formulaire et dans l'export PDF
-  const generalQuestions = [
-    "Le produit est-il complet (produit et accessoires) ?",
-    "Le produit présente-t-il des détériorations ou des faiblesses de n'importe quel type ?",
-    "Le produit est-il complètement fonctionnel conformément au manuel d'utilisation (y compris sous charge nominale) ?",
-    "Tous les boulons/vis sont-ils fixés correctement et le produit est-il monté correctement ?",
-    "Le produit est-il techniquement et fonctionnellement sûr ?",
-    "L'autocollant d'identification est-il facilement lisible et est-il fermement apposé sur le produit ?",
-    "Le produit a-t-il été nettoyé et désinfecté ?",
-    "Tous les défauts trouvés ont-ils été éliminés et tous les composants défectueux ont-ils été remplacés ?",
-  ]
+  const currentDraftId = ref(Date.now().toString())
+  const draftsList = ref([])
 
-  const savQuestions = [
-    "Le produit est-il complet (produit et accessoires) ?",
-    "Le produit présente-t-il des détériorations ou des faiblesses de n'importe quel type ?",
-    "Le produit est-il complètement fonctionnel conformément au manuel d'utilisation (y compris sous charge nominale) ?",
-    "Tous les boulons/vis sont-ils fixés correctement et le produit est-il monté correctement ?",
-    "Le produit est-il techniquement et fonctionnellement sûr ?",
-  ]
+  // Questions et éléments pilotés dynamiquement par le profil métier JSON
+  const generalQuestions = computed(() => configStore.questionSets?.general?.questions || [])
+  const savQuestions = computed(() => configStore.questionSets?.savReception?.questions || [])
+  const currentEtatElements = computed(() => configStore.getElementsForType(typeMateriel.value))
 
-  const etatElements = {
-    lit: ["Barrières", "Potence", "Tête et pied de lit", "Châssis", "Moteur et câblage"],
-    fauteuil_manuel: ["Roues", "Accoudoirs", "Freins", "Repose-pieds", "Toiles (assise et dossier)", "Châssis"],
-    fauteuil_electrique: ["Roues", "Accoudoirs", "Repose-pieds", "assise et dossier", "Châssis", "Batteries", "Moteur et câblage"],
-    leve_personne: ["Structure", "Moteur et câblage", "Batteries", "Commande", "Roues"],
-    dehambulateur: ["Roues", "Freins", "Structure", "Poignées"],
-    autre: ["État général des éléments"]
-  }
+  // Statut du rapport : 'en_cours' | 'a_synchroniser' | 'envoye'
+  const status = ref('en_cours')
+  const archivedReportUid = ref(null)
 
   // Produit
   const serialNumber = ref('')
   const typeMateriel = ref('')
-  const currentEtatElements = computed(() => etatElements[typeMateriel.value] || [])
 
-  // Informations Client
+  // Informations Client dynamiques / standardisées
   const clientName = ref('')
   const clientAddress = ref('')
   const clientNameSav = ref('')
   const latestPositioningAcquisition = ref('')
+  const customClientFields = ref({})
   const signatureData = ref(null)
-  
-  // Photos
+
+  // Photos (déjà compressées avant assignation)
   const photoEnsemble = ref(null)
   const photoEtiquette = ref(null)
   const photoDetails = ref(null)
@@ -57,34 +40,67 @@ export const useFormStore = defineStore('form', () => {
   const savAnswers = ref({})
   const etatAnswers = ref({})
   const notes = ref('')
-  
+
   const currentMode = ref('standard')
 
-  // Récupérer la liste complète des brouillons
-  const fetchDraftsList = async () => {
-    const list = await localforage.getItem('drafts_list')
-    if (list) {
-      draftsList.value = list
-    } else {
-      draftsList.value = []
+  // Construit un snapshot immuable des couples (question, réponse) au moment de la validation
+  const buildStructuredPayload = () => {
+    const savItems = Object.entries(savAnswers.value).map(([k, v]) => ({
+      question: savQuestions.value[Number(k)] || `Question ${Number(k) + 1}`,
+      answer: v
+    }))
+    const etatItems = Object.entries(etatAnswers.value).map(([k, v]) => ({
+      element: currentEtatElements.value[Number(k)] || `Élément ${Number(k) + 1}`,
+      status: v
+    }))
+    const generalItems = Object.entries(generalAnswers.value).map(([k, v]) => ({
+      question: generalQuestions.value[Number(k)] || `Question ${Number(k) + 1}`,
+      answer: v
+    }))
+
+    return {
+      profileId: configStore.profile?.profileId || 'default',
+      mode: currentMode.value,
+      serialNumber: serialNumber.value,
+      typeMateriel: typeMateriel.value,
+      typeMaterielLabel: configStore.getEquipmentLabel(typeMateriel.value, false),
+      clientName: currentMode.value === 'sav' ? clientNameSav.value : clientName.value,
+      clientAddress: clientAddress.value,
+      latestPositioningAcquisition: latestPositioningAcquisition.value,
+      customClientFields: customClientFields.value,
+      savAnswers: savAnswers.value,
+      etatAnswers: etatAnswers.value,
+      generalAnswers: generalAnswers.value,
+      snapshot: {
+        savReception: savItems,
+        elements: etatItems,
+        general: generalItems
+      },
+      notes: notes.value
     }
   }
 
-  // Sauvegarde explicite/automatique du brouillon courant
+  const fetchDraftsList = async () => {
+    const list = await localforage.getItem('drafts_list')
+    draftsList.value = Array.isArray(list) ? list : []
+  }
+
   const saveCurrentDraft = async () => {
     if (!currentDraftId.value) {
       currentDraftId.value = Date.now().toString()
     }
 
-    // On deep-clone l'objet complet pour éviter les DataCloneError dues aux Proxies Vue 3
     const draftData = JSON.parse(JSON.stringify({
       id: currentDraftId.value,
       updatedAt: new Date().toISOString(),
       currentMode: currentMode.value,
+      status: status.value || 'en_cours',
+      archivedReportUid: archivedReportUid.value || null,
       clientName: clientName.value,
       clientAddress: clientAddress.value,
       clientNameSav: clientNameSav.value,
       latestPositioningAcquisition: latestPositioningAcquisition.value,
+      customClientFields: customClientFields.value,
       serialNumber: serialNumber.value,
       typeMateriel: typeMateriel.value,
       signatureData: signatureData.value,
@@ -97,23 +113,36 @@ export const useFormStore = defineStore('form', () => {
       notes: notes.value
     }))
 
-    // Sauvegarde les données complètes
     await localforage.setItem(`draft_${currentDraftId.value}`, draftData)
 
-    // Met à jour la liste des métadonnées pour l'affichage rapide
     await fetchDraftsList()
     const index = draftsList.value.findIndex(d => d.id === currentDraftId.value)
-    
-    // Titre affiché dans la liste
+
     let title = 'Nouveau rapport'
-    if (serialNumber.value) title = `SN: ${serialNumber.value}`
-    if (clientName.value) title += ` - ${clientName.value}`
+    if (currentMode.value === 'sav') {
+      const name = (clientNameSav.value || '').trim()
+      const sn = (serialNumber.value || '').trim()
+      if (name && sn) title = `${name} - SN: ${sn}`
+      else if (name) title = name
+      else if (sn) title = `SN: ${sn}`
+      else title = 'SAV sans nom'
+    } else {
+      const sn = (serialNumber.value || '').trim()
+      const typeLabel = typeMateriel.value ? configStore.getEquipmentLabel(typeMateriel.value, false) : ''
+      if (sn && typeLabel) title = `SN: ${sn} - ${typeLabel}`
+      else if (sn) title = `SN: ${sn}`
+      else if (typeLabel) title = typeLabel
+      else title = 'Rapport sans titre'
+    }
 
     const meta = {
       id: currentDraftId.value,
-      title: title,
+      title,
       updatedAt: draftData.updatedAt,
-      mode: currentMode.value
+      mode: currentMode.value,
+      status: status.value || 'en_cours',
+      archivedReportUid: archivedReportUid.value || null,
+      serialNumber: (serialNumber.value || '').trim()
     }
 
     if (index >= 0) {
@@ -121,20 +150,48 @@ export const useFormStore = defineStore('form', () => {
     } else {
       draftsList.value.push(meta)
     }
-    
+
     await localforage.setItem('drafts_list', JSON.parse(JSON.stringify(draftsList.value)))
   }
 
-  // Charger un brouillon spécifique
+  const updateDraftStatus = async (id, newStatus, reportUid = null) => {
+    if (currentDraftId.value === id) {
+      status.value = newStatus
+      if (reportUid) archivedReportUid.value = reportUid
+      await saveCurrentDraft()
+      return
+    }
+
+    const draft = await localforage.getItem(`draft_${id}`)
+    if (draft) {
+      draft.status = newStatus
+      if (reportUid) draft.archivedReportUid = reportUid
+      draft.updatedAt = new Date().toISOString()
+      await localforage.setItem(`draft_${id}`, draft)
+    }
+
+    await fetchDraftsList()
+    const idx = draftsList.value.findIndex(d => d.id === id)
+    if (idx >= 0) {
+      draftsList.value[idx].status = newStatus
+      if (reportUid) draftsList.value[idx].archivedReportUid = reportUid
+      draftsList.value[idx].updatedAt = new Date().toISOString()
+      await localforage.setItem('drafts_list', JSON.parse(JSON.stringify(draftsList.value)))
+    }
+  }
+
   const loadDraft = async (id) => {
     const draft = await localforage.getItem(`draft_${id}`)
     if (draft) {
       currentDraftId.value = draft.id
       currentMode.value = draft.currentMode || 'standard'
+      status.value = draft.status || 'en_cours'
+      archivedReportUid.value = draft.archivedReportUid || null
       clientName.value = draft.clientName || ''
       clientAddress.value = draft.clientAddress || ''
       clientNameSav.value = draft.clientNameSav || ''
       latestPositioningAcquisition.value = draft.latestPositioningAcquisition || ''
+      customClientFields.value = draft.customClientFields || {}
       serialNumber.value = draft.serialNumber || ''
       typeMateriel.value = draft.typeMateriel || ''
       signatureData.value = draft.signatureData || null
@@ -148,26 +205,29 @@ export const useFormStore = defineStore('form', () => {
     }
   }
 
-  // Effacer un brouillon spécifique
   const deleteDraft = async (id) => {
     await localforage.removeItem(`draft_${id}`)
     await fetchDraftsList()
     draftsList.value = draftsList.value.filter(d => d.id !== id)
     await localforage.setItem('drafts_list', JSON.parse(JSON.stringify(draftsList.value)))
-    
+
     if (currentDraftId.value === id) {
       await startNewDraft()
     }
   }
 
-  // Démarrer un nouveau formulaire vierge
   const startNewDraft = async () => {
     currentDraftId.value = Date.now().toString()
-    currentMode.value = 'standard'
+    if (currentMode.value === 'charge') {
+      currentMode.value = 'standard'
+    }
+    status.value = 'en_cours'
+    archivedReportUid.value = null
     clientName.value = ''
     clientAddress.value = ''
     clientNameSav.value = ''
     latestPositioningAcquisition.value = ''
+    customClientFields.value = {}
     serialNumber.value = ''
     typeMateriel.value = ''
     signatureData.value = null
@@ -180,24 +240,25 @@ export const useFormStore = defineStore('form', () => {
     notes.value = ''
   }
 
-  // Auto-sauvegarde robuste
   let timeout
   watch(
-    [clientName, clientAddress, clientNameSav, serialNumber, typeMateriel, notes, generalAnswers, savAnswers, etatAnswers, currentMode],
+    [clientName, clientAddress, clientNameSav, serialNumber, typeMateriel, notes, generalAnswers, savAnswers, etatAnswers, status],
     () => {
+      if (currentMode.value === 'charge') return
       clearTimeout(timeout)
-      timeout = setTimeout(() => { saveCurrentDraft() }, 1500)
+      timeout = setTimeout(() => { saveCurrentDraft() }, 1200)
     },
     { deep: true }
   )
 
   return {
-    currentDraftId, draftsList, currentMode,
-    clientName, clientAddress, clientNameSav, latestPositioningAcquisition,
+    currentDraftId, draftsList, currentMode, status, archivedReportUid,
+    clientName, clientAddress, clientNameSav, latestPositioningAcquisition, customClientFields,
     serialNumber, typeMateriel, signatureData,
     photoEnsemble, photoEtiquette, photoDetails,
     generalAnswers, savAnswers, etatAnswers, notes,
-    generalQuestions, savQuestions, etatElements, currentEtatElements,
-    fetchDraftsList, saveCurrentDraft, loadDraft, deleteDraft, startNewDraft
+    generalQuestions, savQuestions, currentEtatElements,
+    buildStructuredPayload,
+    fetchDraftsList, saveCurrentDraft, loadDraft, deleteDraft, startNewDraft, updateDraftStatus
   }
 })

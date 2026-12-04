@@ -3,37 +3,53 @@ import vue from '@vitejs/plugin-vue'
 import { VitePWA } from 'vite-plugin-pwa'
 
 export default defineConfig({
-  // Si votre application est sur https://votre-nom.github.io/nom-du-depot/
-  // remplacez './' par '/nom-du-depot/' (avec les slashs). 
-  // './' (relatif) fonctionne souvent bien si c'est à la racine.
-  base: './', 
+  base: './',
   plugins: [
     vue(),
     VitePWA({
+      strategies: 'injectManifest',
+      srcDir: 'src',
+      filename: 'sw.js',
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'masked-icon.svg', 'push-sw.js'],
+      injectRegister: 'auto',
+      includeAssets: [
+        'favicon.svg',
+        'apple-touch-icon.png',
+        'pwa-192x192.png',
+        'pwa-512x512.png',
+        'pwa-badge-96x96.png'
+      ],
       manifest: {
-        name: 'Contrôle Matériel Médical',
-        short_name: 'Contrôle',
-        description: 'Application de suivi et contrôle du matériel médical',
+        name: 'Contrôle Matériel & Maintien de Charge',
+        short_name: 'Contrôle Parc',
+        description: 'Suivi, contrôle et maintien de charge du parc matériel',
+        lang: 'fr',
+        start_url: './',
+        scope: './',
+        display: 'standalone',
+        background_color: '#f8fafc',
         theme_color: '#0ea5e9',
         icons: [
           {
             src: 'pwa-192x192.png',
             sizes: '192x192',
-            type: 'image/png'
+            type: 'image/png',
+            purpose: 'any maskable'
           },
           {
             src: 'pwa-512x512.png',
             sizes: '512x512',
-            type: 'image/png'
+            type: 'image/png',
+            purpose: 'any maskable'
           }
         ]
       },
-      workbox: {
-        // Option pour garder une grande quantité de cache si nécessaire (ex: images)
-        maximumFileSizeToCacheInBytes: 5000000,
-        importScripts: ['push-sw.js']
+      injectManifest: {
+        maximumFileSizeToCacheInBytes: 5000000
+      },
+      devOptions: {
+        enabled: true,
+        type: 'module'
       }
     })
   ]

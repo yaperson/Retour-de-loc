@@ -1,5 +1,6 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import localforage from 'localforage'
 import BarcodeScanner from './BarcodeScanner.vue'
 import {
   fetchDevices,
@@ -7,9 +8,25 @@ import {
   createDevice,
   chargeDevice,
   sendTestPush,
-  triggerChargeCheck
+  triggerChargeCheck,
+  resolveMediaUrl,
+  getArchivedPdfUrl
 } from '../utils/api'
 import { subscribeUserToPush } from '../utils/pushService'
+import { compressImageFile } from '../utils/imageCompressor'
+import { useConfigStore } from '../stores/config'
+import { useAuthStore } from '../stores/auth'
+
+const props = defineProps({
+  initialSerial: { type: String, default: '' }
+})
+
+const emit = defineEmits(['start-inspection-for-device'])
+
+const configStore = useConfigStore()
+const authStore = useAuthStore()
+
+const DEVICES_CACHE_KEY = 'devices_list_cache_v2'
 
 // Onglets internes : 'scan' (scanner/fiche) ou 'list' (dashboard du parc)
 const activeView = ref('scan')
@@ -21,36 +38,30 @@ const searchError = ref('')
 const currentDevice = ref(null)
 const isNewDevice = ref(false)
 
-// Liste globale des appareils pour le dashboard
+// Liste globale des appareils pour le dashboard (Stale-While-Revalidate)
 const devicesList = ref([])
 const isLoadingList = ref(false)
-const selectedCategoryFilter = ref('all') // 'all', 'Location', 'Démo'
-const selectedStatusFilter = ref('all') // 'all', 'overdue', 'warning', 'ok'
+const isRefreshingInBackground = ref(false)
+const selectedCategoryFilter = ref('all')
+const selectedStatusFilter = ref('all')
 const listSearchTerm = ref('')
 
-// Formulaire nouvel appareil
-const newDeviceForm = ref({
-  serialNumber: '',
-  type: 'leve_personne',
-  brand: '',
-  model: '',
-  category: 'Location',
-  intervalDays: 30,
-  photoUrl: null,
-  notes: '',
-  operator: 'Commercial / Atelier'
+// Formulaire nouvel appareil (valeurs par défaut tirées du profil métier)
+const defaultInterval = computed(() => {
+  const def = configStore.chargeIntervals.find(i => i.default)
+  return def ? def.days : (configStore.chargeIntervals[0]?.days || 30)
 })
 
-// Options de types d'appareils
-const typeOptions = [
-  { value: 'leve_personne', label: 'Lève-personne', icon: '🏋️' },
-  { value: 'verticalisateur', label: 'Verticalisateur', icon: '🧍' },
-  { value: 'fauteuil_electrique', label: 'Fauteuil roulant électrique (FRE)', icon: '🧑‍🦽' },
-  { value: 'scooter', label: 'Scooter électrique', icon: '🛵' },
-  { value: 'lit', label: 'Lit médicalisé électrique', icon: '🛏️' },
-  { value: 'pompe_nutrition', label: 'Pompe de nutrition / Perfusion', icon: '💉' },
-  { value: 'autre', label: 'Autre matériel à batterie', icon: '🔋' }
-]
+const newDeviceForm = ref({
+  serialNumber: '',
+  type: configStore.batteryEquipmentTypes[0]?.id || 'autre',
+  brand: '',
+  model: '',
+  category: configStore.categories[0]?.id || 'Location',
+  intervalDays: 30,
+  photoUrl: null,
+  notes: ''
+})
 
 // Feedback messages
 const actionMessage = ref({ type: '', text: '' })
@@ -64,7 +75,6 @@ const showFeedback = (text, type = 'success') => {
   }, 4000)
 }
 
-// Bip sonore doux lors de la validation d'une charge
 const playSuccessBeep = () => {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext
@@ -105,27 +115,44 @@ const searchDevice = async (serial) => {
   isNewDevice.value = false
 
   try {
-    const device = await fetchDeviceBySerial(serial.trim())
-    if (device) {
-      currentDevice.value = device
+    const lookup = await fetchDeviceBySerial(serial.trim())
+    if (lookup && !lookup.notFound && lookup.device) {
+      currentDevice.value = lookup.device
       isNewDevice.value = false
     } else {
-      // Non trouvé => mode création
+      const sug = lookup?.suggestion || null
+      const defaultType = configStore.batteryEquipmentTypes[0]
       isNewDevice.value = true
       currentDevice.value = null
-      newDeviceForm.value.serialNumber = serial.trim()
-      newDeviceForm.value.brand = ''
-      newDeviceForm.value.model = ''
-      newDeviceForm.value.photoUrl = null
-      newDeviceForm.value.notes = ''
+      newDeviceForm.value = {
+        serialNumber: serial.trim(),
+        type: sug?.type || defaultType?.id || 'autre',
+        brand: sug?.brand || '',
+        model: sug?.model || '',
+        category: sug?.category || configStore.categories[0]?.id || 'Location',
+        intervalDays: defaultType?.defaultIntervalDays || defaultInterval.value,
+        photoUrl: null,
+        notes: ''
+      }
+      if (sug) {
+        showFeedback('✨ Fiche pré-remplie automatiquement depuis le catalogue produits !', 'info')
+      }
     }
   } catch (err) {
-    searchError.value = "Impossible de joindre le serveur. Vérifiez que l'API est lancée."
+    searchError.value = "Impossible de joindre le serveur. Vérifiez votre connexion réseau."
     console.error(err)
   } finally {
     isSearching.value = false
   }
 }
+
+// Adapte automatiquement l'intervalle par défaut si l'utilisateur change de type d'appareil
+watch(() => newDeviceForm.value.type, (newTypeId) => {
+  const t = configStore.getEquipmentType(newTypeId)
+  if (t?.defaultIntervalDays) {
+    newDeviceForm.value.intervalDays = t.defaultIntervalDays
+  }
+})
 
 // ==========================================
 // VALIDATION DE CHARGE ("Appareil chargé")
@@ -134,11 +161,13 @@ const handleMarkAsCharged = async (serial) => {
   if (!serial) return
   isSubmitting.value = true
   try {
-    const updated = await chargeDevice(serial, 'Commercial / Atelier', 'Mise en charge effectuée')
-    currentDevice.value = updated
+    const updated = await chargeDevice(serial, authStore.operatorDisplayName, 'Mise en charge effectuée')
+    if (currentDevice.value?.serial_number === serial) {
+      currentDevice.value = updated
+    }
     playSuccessBeep()
-    showFeedback(`✅ Charge enregistrée avec succès pour le N° ${serial} !`, 'success')
-    await loadAllDevices()
+    showFeedback(`✅ Charge enregistrée par ${authStore.operatorDisplayName} pour le N° ${serial} !`, 'success')
+    await loadAllDevices(true)
   } catch (err) {
     showFeedback(`❌ Erreur : ${err.message}`, 'error')
   } finally {
@@ -159,13 +188,14 @@ const handleCreateAndCharge = async () => {
   try {
     const created = await createDevice({
       ...newDeviceForm.value,
+      operator: authStore.operatorDisplayName,
       logNotes: 'Premier enregistrement en base & première mise en charge'
     })
     currentDevice.value = created
     isNewDevice.value = false
     playSuccessBeep()
     showFeedback(`✅ Appareil ${created.brand || ''} ${created.model || ''} créé et chargé !`, 'success')
-    await loadAllDevices()
+    await loadAllDevices(true)
   } catch (err) {
     showFeedback(`❌ Erreur création : ${err.message}`, 'error')
   } finally {
@@ -173,19 +203,17 @@ const handleCreateAndCharge = async () => {
   }
 }
 
-// Photo upload pour le nouvel appareil
-const handleDevicePhoto = (e) => {
-  const file = e.target.files[0]
-  if (file) {
-    const reader = new FileReader()
-    reader.onload = () => {
-      newDeviceForm.value.photoUrl = reader.result
-    }
-    reader.readAsDataURL(file)
+// Photo upload compressée (~80 Ko au lieu de 10 Mo !)
+const handleDevicePhoto = async (e) => {
+  const file = e.target.files?.[0]
+  if (!file) return
+  try {
+    newDeviceForm.value.photoUrl = await compressImageFile(file, { maxDim: 1000, quality: 0.78 })
+  } catch (err) {
+    console.warn('Compression photo échouée :', err)
   }
 }
 
-// Réinitialiser la recherche
 const resetScan = () => {
   scannedSerial.value = ''
   currentDevice.value = null
@@ -194,37 +222,59 @@ const resetScan = () => {
 }
 
 // ==========================================
-// DASHBOARD & LISTE DU PARC
+// DASHBOARD & CACHE INSTANTANÉ (< 50 ms)
 // ==========================================
-const loadAllDevices = async () => {
-  isLoadingList.value = true
+const loadAllDevices = async (silent = false) => {
+  // 1. Afficher le cache local immédiatement s'il n'est pas encore en mémoire
+  if (devicesList.value.length === 0) {
+    try {
+      const cached = await localforage.getItem(DEVICES_CACHE_KEY)
+      if (Array.isArray(cached) && cached.length > 0) {
+        devicesList.value = cached
+      }
+    } catch {}
+  }
+
+  // On ne bloque l'affichage que s'il n'y a vraiment aucune donnée connue
+  if (devicesList.value.length === 0 && !silent) {
+    isLoadingList.value = true
+  } else {
+    isRefreshingInBackground.value = true
+  }
+
   try {
     const data = await fetchDevices()
-    devicesList.value = data.devices || []
+    const freshList = data.devices || []
+    devicesList.value = freshList
+    await localforage.setItem(DEVICES_CACHE_KEY, JSON.parse(JSON.stringify(freshList)))
   } catch (err) {
-    console.warn("Erreur chargement parc :", err)
+    console.warn('Erreur rafraîchissement parc :', err)
   } finally {
     isLoadingList.value = false
+    isRefreshingInBackground.value = false
   }
+}
+
+const switchToListTab = () => {
+  activeView.value = 'list'
+  loadAllDevices(true) // Rafraîchit en arrière-plan sans vider l'écran !
 }
 
 const filteredDevices = computed(() => {
   return devicesList.value.filter(d => {
-    // Filtre catégorie
     if (selectedCategoryFilter.value !== 'all' && d.category !== selectedCategoryFilter.value) {
       return false
     }
-    // Filtre statut
     if (selectedStatusFilter.value !== 'all' && d.status !== selectedStatusFilter.value) {
       return false
     }
-    // Filtre texte
     if (listSearchTerm.value.trim()) {
       const term = listSearchTerm.value.toLowerCase()
       const matchSerial = (d.serial_number || '').toLowerCase().includes(term)
       const matchBrand = (d.brand || '').toLowerCase().includes(term)
       const matchModel = (d.model || '').toLowerCase().includes(term)
-      return matchSerial || matchBrand || matchModel
+      const matchOwner = (d.assigned_user_name || '').toLowerCase().includes(term)
+      return matchSerial || matchBrand || matchModel || matchOwner
     }
     return true
   })
@@ -237,7 +287,6 @@ const stats = computed(() => {
   return { overdue, warning, ok, total: devicesList.value.length }
 })
 
-// Clic sur un appareil de la liste pour voir sa fiche
 const selectDeviceFromList = async (serial) => {
   activeView.value = 'scan'
   scannedSerial.value = serial
@@ -253,12 +302,14 @@ const handleEnablePush = async () => {
     pushStatus.value = 'granted'
     showFeedback(res.message, 'success')
   } else {
-    showFeedback(res.error || 'Échec de l\'abonnement push', 'error')
+    showFeedback(res.error || "Échec de l'abonnement push", 'error')
   }
 }
 
 const handleTestPush = async () => {
   try {
+    // S'assure d'abord que l'abonnement est bien synchronisé côté serveur
+    await subscribeUserToPush()
     const res = await sendTestPush()
     showFeedback(res.message || 'Notification de test envoyée !', 'success')
   } catch (err) {
@@ -270,7 +321,7 @@ const handleCheckCharges = async () => {
   try {
     const res = await triggerChargeCheck()
     showFeedback(res.message || 'Vérification effectuée.', 'info')
-    await loadAllDevices()
+    await loadAllDevices(true)
   } catch (err) {
     showFeedback('Erreur vérification : ' + err.message, 'error')
   }
@@ -292,19 +343,43 @@ const formatDate = (isoString) => {
   }
 }
 
-const getTypeLabel = (typeKey) => {
-  const found = typeOptions.find(t => t.value === typeKey)
-  return found ? `${found.icon} ${found.label}` : `🔋 ${typeKey}`
+const getTypeLabel = (typeKey) => configStore.getEquipmentLabel(typeKey, true)
+
+// Réception de clic sur notification Push quand l'app est déjà ouverte
+const onSwMessage = (event) => {
+  if (event.data?.type === 'PUSH_NOTIFICATION_CLICK' && event.data.serialNumber) {
+    selectDeviceFromList(event.data.serialNumber)
+  }
 }
 
+watch(() => props.initialSerial, (sn) => {
+  if (sn) selectDeviceFromList(sn)
+})
+
+// Recharge le parc si l'utilisateur vient de s'enrôler par QR Code (mise à jour de son scope)
+watch(() => authStore.currentUser?.id, () => {
+  loadAllDevices(true)
+})
+
 onMounted(async () => {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', onSwMessage)
+  }
   await loadAllDevices()
+  if (props.initialSerial) {
+    await selectDeviceFromList(props.initialSerial)
+  }
+})
+
+onBeforeUnmount(() => {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.removeEventListener('message', onSwMessage)
+  }
 })
 </script>
 
 <template>
   <div class="charge-maintenance-container">
-
     <!-- Bannière Notification Feedback -->
     <div v-if="actionMessage.text" class="alert-banner" :class="actionMessage.type">
       {{ actionMessage.text }}
@@ -323,9 +398,9 @@ onMounted(async () => {
         <button
           type="button"
           :class="{ active: activeView === 'list' }"
-          @click="activeView = 'list'; loadAllDevices();"
+          @click="switchToListTab"
         >
-          📋 Parc matériel ({{ stats.total }})
+          📋 Mon Parc ({{ stats.total }})
           <span v-if="stats.overdue > 0" class="badge-mini danger">{{ stats.overdue }}</span>
         </button>
       </div>
@@ -342,7 +417,9 @@ onMounted(async () => {
           🔔 Activer alertes
         </button>
         <div v-else class="push-granted-group">
-          <span class="badge-pill success">🔔 Alertes actives</span>
+          <span class="badge-pill success" @click="handleEnablePush" style="cursor:pointer;" title="Cliquer pour resynchroniser l'abonnement">
+            🔔 Alertes actives
+          </span>
           <button type="button" class="btn-xs" @click="handleTestPush" title="Tester la notification">
             Test
           </button>
@@ -357,7 +434,6 @@ onMounted(async () => {
     <!-- VUE 1 : SCAN & GESTION RAPIDE D'UN APPAREIL                    -->
     <!-- ============================================================== -->
     <div v-if="activeView === 'scan'" class="scan-view">
-
       <!-- Scanner de code-barres / Saisie -->
       <div class="card" v-if="!currentDevice && !isNewDevice">
         <h2 class="card-title">🔍 Identifier l'appareil à charger</h2>
@@ -365,7 +441,6 @@ onMounted(async () => {
           Scannez le code-barres de l'appareil (ou saisissez manuellement son numéro de série).
         </p>
 
-        <!-- Scanner photo/caméra intégré -->
         <BarcodeScanner @scanned="handleScan" />
 
         <div class="manual-input-row" style="margin-top: 1.5rem;">
@@ -394,12 +469,17 @@ onMounted(async () => {
       <div v-if="currentDevice" class="device-card card">
         <div class="device-header">
           <div class="device-main-info">
-            <span class="type-badge">{{ getTypeLabel(currentDevice.type) }}</span>
-            <span class="category-badge" :class="currentDevice.category === 'Démo' ? 'demo' : 'location'">
-              {{ currentDevice.category || 'Location' }}
-            </span>
+            <div class="badges-wrap">
+              <span class="type-badge">{{ getTypeLabel(currentDevice.type) }}</span>
+              <span class="category-badge" :class="currentDevice.category === 'Démo' ? 'demo' : 'location'">
+                {{ currentDevice.category || 'Location' }}
+              </span>
+              <span v-if="currentDevice.assigned_user_name" class="owner-badge">
+                👤 {{ currentDevice.assigned_user_name }}
+              </span>
+            </div>
             <h2 class="device-name">
-              {{ currentDevice.brand || '' }} {{ currentDevice.model || 'Appareil médical' }}
+              {{ currentDevice.brand || '' }} {{ currentDevice.model || 'Équipement suivi' }}
             </h2>
             <div class="device-serial">
               N° de série : <strong>{{ currentDevice.serial_number }}</strong>
@@ -407,7 +487,7 @@ onMounted(async () => {
           </div>
 
           <div v-if="currentDevice.photo_url" class="device-photo-thumb">
-            <img :src="currentDevice.photo_url" alt="Photo appareil" />
+            <img :src="resolveMediaUrl(currentDevice.photo_url)" alt="Photo appareil" loading="lazy" />
           </div>
         </div>
 
@@ -449,11 +529,47 @@ onMounted(async () => {
           <p class="charge-hint">
             Cliquez dès que l'appareil a été rechargé ou branché au secteur. Cela réinitialise le délai à {{ currentDevice.interval_days }} jours.
           </p>
+          <button
+            type="button"
+            class="action-btn"
+            style="margin-top: 0.75rem; width: 100%;"
+            @click="emit('start-inspection-for-device', { serialNumber: currentDevice.serial_number, type: currentDevice.type })"
+          >
+            📝 Créer un rapport de contrôle pour cet appareil
+          </button>
+        </div>
+
+        <!-- Historique des Rapports de Contrôle archivés sur cet appareil (Point 3) -->
+        <div class="charge-history-section">
+          <h3>📄 Rapports de contrôle archivés ({{ currentDevice.reports?.length || 0 }})</h3>
+          <div v-if="!currentDevice.reports || currentDevice.reports.length === 0" class="empty-hint">
+            Aucun rapport de contrôle archivé pour ce numéro de série.
+          </div>
+          <ul v-else class="history-list">
+            <li v-for="rep in currentDevice.reports" :key="rep.report_uid" class="history-item report-item">
+              <div class="report-item-info">
+                <span class="history-date">📅 {{ formatDate(rep.created_at) }}</span>
+                <span class="badge-mode">{{ rep.mode.toUpperCase() }}</span>
+                <span v-if="rep.has_anomaly" class="badge-anomaly">⚠️ Anomalie</span>
+                <span class="history-op">👤 {{ rep.operator_name }}</span>
+                <span v-if="rep.client_name" class="history-note">Usager : {{ rep.client_name }}</span>
+              </div>
+              <a
+                v-if="rep.pdf_filename"
+                :href="getArchivedPdfUrl(rep.report_uid)"
+                target="_blank"
+                rel="noopener"
+                class="btn-pdf-link"
+              >
+                📥 PDF
+              </a>
+            </li>
+          </ul>
         </div>
 
         <!-- Historique des dernières charges -->
         <div class="charge-history-section">
-          <h3>Historique des recharges</h3>
+          <h3>⚡ Historique des recharges</h3>
           <div v-if="!currentDevice.logs || currentDevice.logs.length === 0" class="empty-hint">
             Aucun historique précédent enregistré.
           </div>
@@ -477,7 +593,7 @@ onMounted(async () => {
           <span class="badge-new">✨ Nouveau produit détecté</span>
           <h2>Enregistrement du matériel</h2>
           <p class="subtitle">
-            Ce numéro de série n'est pas encore suivi. Renseignez ces quelques informations pour l'ajouter au suivi de maintien de charge.
+            Ce numéro de série n'est pas encore suivi. Renseignez ces informations pour l'ajouter au parc.
           </p>
         </div>
 
@@ -495,7 +611,7 @@ onMounted(async () => {
           <div class="form-group">
             <label>Type d'équipement :</label>
             <select v-model="newDeviceForm.type" required>
-              <option v-for="t in typeOptions" :key="t.value" :value="t.value">
+              <option v-for="t in configStore.batteryEquipmentTypes" :key="t.id" :value="t.id">
                 {{ t.icon }} {{ t.label }}
               </option>
             </select>
@@ -523,17 +639,13 @@ onMounted(async () => {
           <div class="form-group">
             <label>Catégorie de parc :</label>
             <div class="radio-pill-group">
-              <label :class="{ selected: newDeviceForm.category === 'Location' }">
-                <input type="radio" value="Location" v-model="newDeviceForm.category" />
-                📦 Matériel Location
-              </label>
-              <label :class="{ selected: newDeviceForm.category === 'Démo' }">
-                <input type="radio" value="Démo" v-model="newDeviceForm.category" />
-                ✨ Matériel Démo / Expo
-              </label>
-              <label :class="{ selected: newDeviceForm.category === 'Atelier' }">
-                <input type="radio" value="Atelier" v-model="newDeviceForm.category" />
-                🔧 Atelier / Stock
+              <label
+                v-for="cat in configStore.categories"
+                :key="cat.id"
+                :class="{ selected: newDeviceForm.category === cat.id }"
+              >
+                <input type="radio" :value="cat.id" v-model="newDeviceForm.category" />
+                {{ cat.icon }} {{ cat.label }}
               </label>
             </div>
           </div>
@@ -541,23 +653,19 @@ onMounted(async () => {
           <div class="form-group">
             <label>Fréquence de charge recommandée :</label>
             <div class="radio-pill-group">
-              <label :class="{ selected: newDeviceForm.intervalDays === 14 }">
-                <input type="radio" :value="14" v-model="newDeviceForm.intervalDays" />
-                2 semaines (14j)
-              </label>
-              <label :class="{ selected: newDeviceForm.intervalDays === 30 }">
-                <input type="radio" :value="30" v-model="newDeviceForm.intervalDays" />
-                1 mois (30j - Recommandé)
-              </label>
-              <label :class="{ selected: newDeviceForm.intervalDays === 60 }">
-                <input type="radio" :value="60" v-model="newDeviceForm.intervalDays" />
-                2 mois (60j)
+              <label
+                v-for="intv in configStore.chargeIntervals"
+                :key="intv.days"
+                :class="{ selected: newDeviceForm.intervalDays === intv.days }"
+              >
+                <input type="radio" :value="intv.days" v-model="newDeviceForm.intervalDays" />
+                {{ intv.label }}
               </label>
             </div>
           </div>
 
           <div class="form-group">
-            <label>Photo de l'appareil (Optionnelle) :</label>
+            <label>Photo de l'appareil (Optionnelle, compressée automatiquement) :</label>
             <input
               type="file"
               accept="image/*"
@@ -596,14 +704,12 @@ onMounted(async () => {
           </div>
         </form>
       </div>
-
     </div>
 
     <!-- ============================================================== -->
     <!-- VUE 2 : TABLEAU DE BORD DU PARC MATÉRIEL (DASHBOARD)           -->
     <!-- ============================================================== -->
     <div v-if="activeView === 'list'" class="dashboard-view">
-
       <!-- Compteurs Statistiques -->
       <div class="stats-row">
         <div
@@ -638,7 +744,7 @@ onMounted(async () => {
           <input
             type="text"
             v-model="listSearchTerm"
-            placeholder="Rechercher par n° de série, marque ou modèle..."
+            placeholder="Rechercher par n° de série, marque, modèle ou responsable..."
             class="search-input"
           />
 
@@ -651,19 +757,15 @@ onMounted(async () => {
               Tous ({{ devicesList.length }})
             </button>
             <button
+              v-for="cat in configStore.categories"
+              :key="cat.id"
               type="button"
-              :class="{ selected: selectedCategoryFilter === 'Location' }"
-              @click="selectedCategoryFilter = 'Location'"
+              :class="{ selected: selectedCategoryFilter === cat.id }"
+              @click="selectedCategoryFilter = cat.id"
             >
-              📦 Location
+              {{ cat.icon }} {{ cat.id }}
             </button>
-            <button
-              type="button"
-              :class="{ selected: selectedCategoryFilter === 'Démo' }"
-              @click="selectedCategoryFilter = 'Démo'"
-            >
-              ✨ Démo
-            </button>
+            <span v-if="isRefreshingInBackground" class="sync-indicator">🔄 Synchro...</span>
           </div>
         </div>
       </div>
@@ -675,7 +777,12 @@ onMounted(async () => {
 
       <div v-else-if="filteredDevices.length === 0" class="empty-state card">
         <p>Aucun appareil ne correspond aux filtres sélectionnés.</p>
-        <button type="button" class="action-btn" @click="selectedCategoryFilter = 'all'; selectedStatusFilter = 'all'; listSearchTerm = '';">
+        <button
+          v-if="selectedCategoryFilter !== 'all' || selectedStatusFilter !== 'all' || listSearchTerm"
+          type="button"
+          class="action-btn"
+          @click="selectedCategoryFilter = 'all'; selectedStatusFilter = 'all'; listSearchTerm = '';"
+        >
           Réinitialiser les filtres
         </button>
       </div>
@@ -696,10 +803,15 @@ onMounted(async () => {
           </div>
 
           <h3 class="grid-card-title">
-            {{ d.brand || '' }} {{ d.model || 'Matériel médical' }}
+            {{ d.brand || '' }} {{ d.model || 'Équipement suivi' }}
           </h3>
           <div class="grid-card-serial">
             N° : <strong>{{ d.serial_number }}</strong>
+          </div>
+
+          <div class="grid-card-meta-badges" v-if="d.assigned_user_name || d.reports_count > 0">
+            <span v-if="d.assigned_user_name" class="owner-pill">👤 {{ d.assigned_user_name }}</span>
+            <span v-if="d.reports_count > 0" class="report-pill">📄 {{ d.reports_count }} rapport(s)</span>
           </div>
 
           <div class="grid-card-status">
@@ -730,9 +842,7 @@ onMounted(async () => {
           </div>
         </div>
       </div>
-
     </div>
-
   </div>
 </template>
 
@@ -743,20 +853,17 @@ onMounted(async () => {
   gap: 1rem;
 }
 
-/* Alert Banner */
 .alert-banner {
   padding: 0.75rem 1rem;
   border-radius: var(--radius-md);
   font-weight: 500;
   font-size: 0.95rem;
   text-align: center;
-  animation: fadeIn 0.3s ease;
 }
 .alert-banner.success { background-color: #dcfce7; color: #166534; border: 1px solid #86efac; }
 .alert-banner.error { background-color: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
 .alert-banner.info { background-color: #e0f2fe; color: #075985; border: 1px solid #bae6fd; }
 
-/* Sub nav */
 .sub-nav-bar {
   display: flex;
   justify-content: space-between;
@@ -791,283 +898,186 @@ onMounted(async () => {
   font-size: 0.75rem;
   margin-left: 0.3rem;
 }
-.badge-mini.danger {
-  background: #ef4444;
-  color: white;
-}
+.badge-mini.danger { background: #ef4444; color: white; }
 
-.push-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-}
-.push-granted-group {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-}
-.badge-pill {
-  font-size: 0.75rem;
-  padding: 0.2rem 0.5rem;
-  border-radius: 999px;
-}
+.push-actions { display: flex; align-items: center; gap: 0.4rem; }
+.push-granted-group { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+.btn-sm { padding: 0.35rem 0.65rem; font-size: 0.8rem; }
+.btn-xs { padding: 0.25rem 0.5rem; font-size: 0.75rem; background: #f1f5f9; }
 .badge-pill.success {
+  font-size: 0.75rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
   background: #dcfce7;
   color: #166534;
-}
-.btn-xs {
-  font-size: 0.7rem;
-  padding: 0.2rem 0.4rem;
-}
-.btn-sm {
-  font-size: 0.8rem;
-  padding: 0.3rem 0.6rem;
-}
-.btn-outline {
-  border-color: var(--primary-color);
-  color: var(--primary-color);
+  font-weight: 600;
 }
 
-/* Card titles */
-.card-title {
-  font-size: 1.15rem;
-  font-weight: 700;
-  margin-bottom: 0.25rem;
-}
-.card-subtitle {
-  color: var(--text-muted);
-  font-size: 0.875rem;
-  margin-bottom: 1rem;
-}
+.card-title { font-size: 1.15rem; margin-bottom: 0.25rem; }
+.card-subtitle { font-size: 0.875rem; color: var(--text-muted); margin-bottom: 1rem; }
 
-.manual-input-row {
-  display: flex;
-  gap: 0.5rem;
-}
-.manual-input-row input {
-  flex: 1;
-}
+.manual-input-row { display: flex; gap: 0.5rem; }
+.manual-input-row input { flex: 1; }
+.error-text { color: var(--danger); font-size: 0.875rem; font-weight: 500; }
 
-/* Fiche Appareil Trouvé */
-.device-card {
-  border-left: 6px solid var(--primary-color);
-}
+/* Device Card */
 .device-header {
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
   gap: 1rem;
-  margin-bottom: 1.25rem;
+  align-items: flex-start;
+  margin-bottom: 1rem;
 }
-.device-name {
-  font-size: 1.35rem;
-  font-weight: 700;
-  margin: 0.4rem 0 0.2rem 0;
-}
-.device-serial {
-  font-size: 0.95rem;
-  color: var(--text-muted);
-}
-.type-badge {
-  display: inline-block;
-  font-size: 0.8rem;
-  font-weight: 600;
-  background: #f1f5f9;
-  padding: 0.2rem 0.6rem;
-  border-radius: var(--radius-md);
-  margin-right: 0.5rem;
-}
-.category-badge {
+.badges-wrap { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.4rem; }
+.type-badge, .category-badge, .owner-badge {
   display: inline-block;
   font-size: 0.75rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 6px;
   font-weight: 600;
-  padding: 0.2rem 0.5rem;
-  border-radius: var(--radius-md);
 }
-.category-badge.location { background: #e0f2fe; color: #0284c7; }
-.category-badge.demo { background: #fef3c7; color: #d97706; }
+.type-badge { background: #f1f5f9; color: #334155; }
+.category-badge.location { background: #e0f2fe; color: #0369a1; }
+.category-badge.demo { background: #fae8ff; color: #86198f; }
+.owner-badge { background: #fef3c7; color: #92400e; }
 
+.device-name { font-size: 1.25rem; margin: 0.25rem 0; }
+.device-serial { font-size: 0.9rem; color: var(--text-muted); }
 .device-photo-thumb img {
-  width: 90px;
-  height: 90px;
+  width: 84px;
+  height: 84px;
   object-fit: cover;
-  border-radius: var(--radius-md);
+  border-radius: 8px;
   border: 1px solid var(--border-color);
 }
 
-/* Statut batterie */
 .battery-status-box {
   padding: 1rem;
   border-radius: var(--radius-md);
-  margin-bottom: 1.5rem;
+  margin-bottom: 1.25rem;
+  border-left: 5px solid #10b981;
+  background: #f0fdf4;
 }
-.battery-status-box.ok {
-  background-color: #f0fdf4;
-  border: 1px solid #bbf7d0;
-  color: #166534;
-}
-.battery-status-box.warning {
-  background-color: #fffbeb;
-  border: 1px solid #fde68a;
-  color: #92400e;
-}
-.battery-status-box.overdue {
-  background-color: #fef2f2;
-  border: 1px solid #fecaca;
-  color: #991b1b;
-}
-.status-indicator {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-}
-.status-icon {
-  font-size: 1.75rem;
-}
-.status-texts strong {
-  display: block;
-  font-size: 1.05rem;
-}
+.battery-status-box.warning { border-left-color: #f59e0b; background: #fffbeb; }
+.battery-status-box.overdue { border-left-color: #ef4444; background: #fef2f2; }
+.status-indicator { display: flex; gap: 0.75rem; align-items: center; }
+.status-icon { font-size: 1.5rem; }
 .charge-meta-dates {
-  font-size: 0.85rem;
-  margin-top: 0.35rem;
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
-  color: inherit;
-  opacity: 0.9;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  margin-top: 0.25rem;
 }
 
-/* Bouton charge principale */
-.action-charge-section {
-  text-align: center;
-  margin-bottom: 1.5rem;
-  padding-bottom: 1.5rem;
-  border-bottom: 1px solid var(--border-color);
-}
+.action-charge-section { text-align: center; margin-bottom: 1.5rem; }
 .charge-submit-btn {
   width: 100%;
-  max-width: 480px;
-  padding: 1rem 1.5rem;
-  font-size: 1.15rem;
+  padding: 1rem;
+  font-size: 1.05rem;
   font-weight: 700;
-  background-color: var(--success);
+  background: linear-gradient(135deg, #10b981, #059669);
   color: white;
   border: none;
-  border-radius: var(--radius-lg);
-  box-shadow: 0 4px 6px -1px rgba(16, 185, 129, 0.3);
-  transition: transform 0.1s ease, background-color 0.2s ease;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
 }
-.charge-submit-btn:hover {
-  background-color: #059669;
-  transform: translateY(-1px);
-}
-.charge-hint {
-  font-size: 0.825rem;
-  color: var(--text-muted);
-  margin-top: 0.5rem;
-}
+.charge-submit-btn:hover { opacity: 0.95; }
+.charge-hint { font-size: 0.8rem; color: var(--text-muted); margin-top: 0.4rem; }
 
-/* Historique */
-.charge-history-section h3 {
-  font-size: 1rem;
-  font-weight: 600;
-  margin-bottom: 0.75rem;
+.charge-history-section {
+  border-top: 1px solid var(--border-color);
+  padding-top: 1rem;
+  margin-top: 1rem;
 }
-.history-list {
-  list-style: none;
-  padding: 0;
-  margin: 0 0 1.5rem 0;
-  max-height: 180px;
-  overflow-y: auto;
-}
+.charge-history-section h3 { font-size: 0.95rem; margin-bottom: 0.6rem; }
+.empty-hint { font-size: 0.85rem; color: var(--text-muted); font-style: italic; }
+.history-list { list-style: none; display: flex; flex-direction: column; gap: 0.5rem; }
 .history-item {
   display: flex;
   flex-wrap: wrap;
+  gap: 0.6rem;
   align-items: center;
-  gap: 0.5rem;
   padding: 0.5rem 0.75rem;
   background: var(--bg-color);
-  border-radius: var(--radius-md);
-  margin-bottom: 0.4rem;
-  font-size: 0.85rem;
+  border-radius: 6px;
+  font-size: 0.82rem;
 }
-.history-date { font-weight: 600; }
-.history-op { color: var(--text-muted); }
-.history-note { font-style: italic; color: var(--text-muted); }
-.btn-back {
-  width: 100%;
+.report-item { justify-content: space-between; }
+.report-item-info { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+.badge-mode {
+  background: #e0f2fe;
+  color: #0369a1;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: 0.72rem;
 }
+.badge-anomaly {
+  background: #fee2e2;
+  color: #991b1b;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: 0.72rem;
+}
+.btn-pdf-link {
+  text-decoration: none;
+  background: var(--primary-color);
+  color: white;
+  padding: 0.25rem 0.6rem;
+  border-radius: 6px;
+  font-weight: 600;
+  font-size: 0.78rem;
+}
+.btn-back { width: 100%; margin-top: 1rem; }
 
-/* Fiche Nouvel Appareil */
-.new-device-card {
-  border-left: 6px solid #8b5cf6;
-}
+/* New device form */
 .badge-new {
   display: inline-block;
-  background: #ede9fe;
-  color: #6d28d9;
-  font-size: 0.8rem;
-  font-weight: 700;
-  padding: 0.25rem 0.75rem;
+  background: #dbeafe;
+  color: #1e40af;
+  padding: 0.2rem 0.6rem;
   border-radius: 999px;
-  margin-bottom: 0.5rem;
-}
-.highlight-input {
-  font-weight: bold;
-  background-color: #f8fafc;
-}
-.form-row {
-  display: flex;
-  gap: 0.75rem;
-}
-.flex-1 { flex: 1; }
-
-.radio-pill-group {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-}
-.radio-pill-group label {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.4rem 0.75rem;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  background: white;
-  cursor: pointer;
-  font-size: 0.875rem;
-}
-.radio-pill-group label.selected {
-  border-color: var(--primary-color);
-  background: #f0f9ff;
-  color: var(--primary-color);
+  font-size: 0.78rem;
   font-weight: 600;
+  margin-bottom: 0.4rem;
+}
+.subtitle { font-size: 0.875rem; color: var(--text-muted); margin-bottom: 1rem; }
+.form-row { display: flex; gap: 0.75rem; flex-wrap: wrap; }
+.flex-1 { flex: 1; min-width: 140px; }
+.radio-pill-group { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.radio-pill-group label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.45rem 0.75rem;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  cursor: pointer;
+  font-size: 0.85rem;
+  background: var(--bg-color);
+}
+.radio-pill-group label input { display: none; }
+.radio-pill-group label.selected {
+  background: var(--primary-color);
+  color: white;
+  border-color: var(--primary-color);
 }
 .photo-preview-box img {
-  max-width: 120px;
-  max-height: 120px;
-  border-radius: var(--radius-md);
+  max-height: 150px;
+  border-radius: 8px;
   margin-top: 0.5rem;
 }
-.large-btn {
-  font-size: 1.05rem;
-  padding: 0.85rem 1.5rem;
-}
-.form-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  margin-top: 1.5rem;
-}
+.form-actions { display: flex; gap: 0.5rem; margin-top: 1rem; flex-wrap: wrap; }
+.large-btn { flex: 1; }
 
-/* DASHBOARD VUE */
+/* Dashboard */
 .stats-row {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 0.75rem;
-  margin-bottom: 1rem;
 }
 .stat-card {
   background: white;
@@ -1076,128 +1086,55 @@ onMounted(async () => {
   padding: 0.75rem;
   text-align: center;
   cursor: pointer;
-  transition: all 0.2s ease;
 }
-.stat-card:hover {
-  transform: translateY(-2px);
-}
-.stat-card.active {
-  box-shadow: 0 0 0 2px var(--primary-color);
-}
-.stat-number {
-  display: block;
-  font-size: 1.6rem;
-  font-weight: 800;
-}
-.stat-card.danger .stat-number { color: #dc2626; }
-.stat-card.warning .stat-number { color: #d97706; }
-.stat-card.success .stat-number { color: #16a34a; }
-.stat-label {
-  font-size: 0.8rem;
-  font-weight: 600;
-  color: var(--text-muted);
-}
+.stat-card.active { outline: 2px solid var(--primary-color); }
+.stat-number { display: block; font-size: 1.5rem; font-weight: 800; }
+.stat-label { font-size: 0.78rem; color: var(--text-muted); }
 
-.filters-card {
-  padding: 1rem;
-}
-.filter-controls {
-  display: flex;
-  flex-direction: column;
-  gap: 0.75rem;
-}
-.search-input {
-  width: 100%;
-}
-.category-filters {
-  display: flex;
-  gap: 0.5rem;
-  flex-wrap: wrap;
-}
+.filter-controls { display: flex; flex-direction: column; gap: 0.75rem; }
+.category-filters { display: flex; gap: 0.4rem; flex-wrap: wrap; align-items: center; }
+.sync-indicator { font-size: 0.75rem; color: var(--text-muted); margin-left: auto; }
+.loading-state, .empty-state { text-align: center; padding: 2rem; color: var(--text-muted); }
 
 .devices-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 1rem;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 0.85rem;
 }
 .device-grid-card {
+  margin-bottom: 0;
   padding: 1rem;
   cursor: pointer;
-  transition: transform 0.15s ease, box-shadow 0.15s ease;
-  position: relative;
-  border-left: 5px solid #cbd5e1;
-}
-.device-grid-card:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-md);
-}
-.device-grid-card.overdue { border-left-color: #ef4444; }
-.device-grid-card.warning { border-left-color: #f59e0b; }
-.device-grid-card.ok { border-left-color: #10b981; }
-
-.grid-card-top {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 0.5rem;
+  flex-direction: column;
+  gap: 0.45rem;
+  border-left: 4px solid #10b981;
 }
-.type-pill {
-  font-size: 0.75rem;
-  font-weight: 600;
-  background: #f1f5f9;
-  padding: 0.15rem 0.5rem;
-  border-radius: 4px;
-}
-.category-pill {
-  font-size: 0.7rem;
-  padding: 0.15rem 0.4rem;
-  border-radius: 4px;
-}
-.category-pill.location { background: #e0f2fe; color: #0284c7; }
-.category-pill.demo { background: #fef3c7; color: #d97706; }
-
-.grid-card-title {
-  font-size: 1.05rem;
-  font-weight: 700;
-  margin-bottom: 0.25rem;
-}
-.grid-card-serial {
-  font-size: 0.85rem;
-  color: var(--text-muted);
-  margin-bottom: 0.5rem;
-}
-.grid-card-status {
-  margin-bottom: 0.5rem;
-}
-.status-badge {
-  display: inline-block;
-  font-size: 0.75rem;
-  font-weight: 700;
-  padding: 0.2rem 0.5rem;
-  border-radius: 999px;
-}
+.device-grid-card.warning { border-left-color: #f59e0b; }
+.device-grid-card.overdue { border-left-color: #ef4444; }
+.grid-card-top { display: flex; justify-content: space-between; font-size: 0.75rem; }
+.type-pill { color: var(--text-muted); font-weight: 600; }
+.category-pill { padding: 0.1rem 0.45rem; border-radius: 4px; font-weight: 600; background: #e0f2fe; color: #0369a1; }
+.category-pill.demo { background: #fae8ff; color: #86198f; }
+.grid-card-title { font-size: 1rem; margin: 0; }
+.grid-card-serial { font-size: 0.82rem; color: var(--text-muted); }
+.grid-card-meta-badges { display: flex; gap: 0.35rem; flex-wrap: wrap; }
+.owner-pill { font-size: 0.72rem; background: #fef3c7; color: #92400e; padding: 0.1rem 0.4rem; border-radius: 4px; font-weight: 600; }
+.report-pill { font-size: 0.72rem; background: #f1f5f9; color: #334155; padding: 0.1rem 0.4rem; border-radius: 4px; font-weight: 600; }
+.status-badge { display: inline-block; font-size: 0.78rem; font-weight: 600; padding: 0.2rem 0.5rem; border-radius: 4px; }
 .status-badge.danger { background: #fee2e2; color: #991b1b; }
 .status-badge.warning { background: #fef3c7; color: #92400e; }
 .status-badge.success { background: #dcfce7; color: #166534; }
-
-.grid-card-dates {
-  font-size: 0.75rem;
-  color: var(--text-muted);
-  margin-bottom: 0.75rem;
-}
+.grid-card-dates { font-size: 0.75rem; color: var(--text-muted); }
+.grid-card-actions { margin-top: auto; padding-top: 0.4rem; }
 .btn-fast-charge {
   width: 100%;
-  background: #f0fdf4;
-  color: #166534;
-  border-color: #86efac;
+  background: #ecfdf5;
+  color: #065f46;
+  border: 1px solid #a7f3d0;
   font-weight: 600;
+  font-size: 0.82rem;
+  padding: 0.4rem;
 }
-.btn-fast-charge:hover {
-  background: #dcfce7;
-}
-
-@keyframes fadeIn {
-  from { opacity: 0; transform: translateY(-5px); }
-  to { opacity: 1; transform: translateY(0); }
-}
+.btn-fast-charge:hover { background: #d1fae5; }
 </style>

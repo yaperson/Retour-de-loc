@@ -1,0 +1,688 @@
+<script setup>
+import { ref, computed, onMounted } from 'vue'
+import QRCode from 'qrcode'
+import { useAuthStore } from '../stores/auth'
+import { useConfigStore } from '../stores/config'
+import {
+  API_BASE,
+  fetchAdminUsers,
+  createAdminUser,
+  updateAdminUser,
+  revokeAdminUser,
+  fetchDevices,
+  importKanbinouTeamRequest,
+  syncKanbinouResourcesRequest,
+  importExternalCatalogRequest
+} from '../utils/api'
+
+const authStore = useAuthStore()
+const configStore = useConfigStore()
+
+// Connexion Admin (1 seule fois -> session permanente !)
+const loginTab = ref(authStore.kanbinouConfiguredOnServer ? 'kanbinou' : 'local')
+const loginForm = ref({
+  kanbinouUrl: authStore.defaultKanbinouUrl || '',
+  username: '',
+  password: '',
+  agencyId: '',
+  localPassword: ''
+})
+const loginError = ref('')
+const isLoggingIn = ref(false)
+
+// Données Admin
+const users = ref([])
+const allDevices = ref([])
+const isLoadingData = ref(false)
+const feedback = ref({ type: '', text: '' })
+
+// Création / Édition d'un collaborateur & ses scopes (ex: UserA -> P1, P2)
+const showUserEditor = ref(false)
+const editingUserId = ref(null)
+const deviceFilterText = ref('')
+const userForm = ref({
+  name: '',
+  role: 'operator',
+  seeAll: false,
+  categories: ['Location'],
+  assignedSerials: []
+})
+
+// Modale QR Code d'accès à montrer au collaborateur
+const qrModalUser = ref(null)
+const qrDataUrl = ref('')
+const qrEnrollLink = ref('')
+
+const showBanner = (text, type = 'success') => {
+  feedback.value = { text, type }
+  setTimeout(() => { feedback.value = { text: '', type: '' } }, 4500)
+}
+
+const handleAdminLogin = async () => {
+  loginError.value = ''
+  isLoggingIn.value = true
+  try {
+    if (loginTab.value === 'kanbinou') {
+      await authStore.loginAdmin({
+        mode: 'kanbinou',
+        kanbinouUrl: loginForm.value.kanbinouUrl,
+        username: loginForm.value.username,
+        password: loginForm.value.password,
+        agencyId: loginForm.value.agencyId
+      })
+    } else {
+      await authStore.loginAdmin({
+        mode: 'local',
+        password: loginForm.value.localPassword
+      })
+    }
+    await loadAdminDashboard()
+  } catch (err) {
+    loginError.value = err.message
+  } finally {
+    isLoggingIn.value = false
+  }
+}
+
+const loadAdminDashboard = async () => {
+  if (!authStore.isAdmin) return
+  isLoadingData.value = true
+  try {
+    const [usersData, devicesData] = await Promise.all([
+      fetchAdminUsers(),
+      fetchDevices('', true)
+    ])
+    users.value = usersData.users || []
+    allDevices.value = devicesData.devices || []
+  } catch (err) {
+    showBanner(err.message, 'error')
+  } finally {
+    isLoadingData.value = false
+  }
+}
+
+const openCreateUser = () => {
+  editingUserId.value = null
+  deviceFilterText.value = ''
+  userForm.value = {
+    name: '',
+    role: 'operator',
+    seeAll: false,
+    categories: ['Location'],
+    assignedSerials: []
+  }
+  showUserEditor.value = true
+}
+
+const openEditUser = (u) => {
+  editingUserId.value = u.id
+  deviceFilterText.value = ''
+  const ownedSerials = allDevices.value
+    .filter(d => Number(d.assigned_user_id) === Number(u.id))
+    .map(d => d.serial_number)
+
+  userForm.value = {
+    name: u.name,
+    role: u.role || 'operator',
+    seeAll: Boolean(u.scopes?.seeAll),
+    categories: [...(u.scopes?.categories || [])],
+    assignedSerials: ownedSerials
+  }
+  showUserEditor.value = true
+}
+
+const toggleCategoryScope = (catId) => {
+  const idx = userForm.value.categories.indexOf(catId)
+  if (idx >= 0) userForm.value.categories.splice(idx, 1)
+  else userForm.value.categories.push(catId)
+}
+
+const toggleAssignedSerial = (serial) => {
+  const idx = userForm.value.assignedSerials.indexOf(serial)
+  if (idx >= 0) userForm.value.assignedSerials.splice(idx, 1)
+  else userForm.value.assignedSerials.push(serial)
+}
+
+const filteredAssignableDevices = computed(() => {
+  const q = deviceFilterText.value.trim().toLowerCase()
+  if (!q) return allDevices.value
+  return allDevices.value.filter(d =>
+    (d.serial_number || '').toLowerCase().includes(q) ||
+    (d.brand || '').toLowerCase().includes(q) ||
+    (d.model || '').toLowerCase().includes(q) ||
+    (d.category || '').toLowerCase().includes(q)
+  )
+})
+
+const saveUser = async () => {
+  if (!userForm.value.name.trim()) return
+  const payload = {
+    name: userForm.value.name.trim(),
+    role: userForm.value.role,
+    scopes: {
+      seeAll: userForm.value.seeAll,
+      categories: userForm.value.categories,
+      serials: userForm.value.assignedSerials
+    },
+    assignedSerials: userForm.value.assignedSerials
+  }
+
+  try {
+    let savedUser
+    if (editingUserId.value) {
+      savedUser = await updateAdminUser(editingUserId.value, payload)
+      showBanner(`✅ Périmètre mis à jour pour ${savedUser.name} (actif immédiatement sur son téléphone).`)
+    } else {
+      savedUser = await createAdminUser(payload)
+      showBanner(`✅ Accès créé pour ${savedUser.name} ! Montrez-lui son QR Code.`)
+    }
+    showUserEditor.value = false
+    await loadAdminDashboard()
+    if (!editingUserId.value && savedUser) {
+      await showQrForUser(savedUser)
+    }
+  } catch (err) {
+    showBanner(err.message, 'error')
+  }
+}
+
+const showQrForUser = async (u) => {
+  qrModalUser.value = u
+  const baseUrl = window.location.origin + window.location.pathname
+  const url = new URL(baseUrl)
+  url.searchParams.set('enroll', u.deviceToken)
+  // Embarque l'URL de l'API si différente de l'origine pour connecter automatiquement à l'entreprise
+  if (API_BASE && !API_BASE.includes('localhost')) {
+    url.searchParams.set('api', API_BASE)
+  }
+  qrEnrollLink.value = url.toString()
+  qrDataUrl.value = await QRCode.toDataURL(qrEnrollLink.value, {
+    width: 280,
+    margin: 2,
+    color: { dark: '#0f172a', light: '#ffffff' }
+  })
+}
+
+const copyEnrollLink = async () => {
+  try {
+    await navigator.clipboard.writeText(qrEnrollLink.value)
+    showBanner('📋 Lien d\'accès copié dans le presse-papiers !')
+  } catch {}
+}
+
+const handleRevoke = async (u) => {
+  if (!confirm(`Révoquer immédiatement l'accès de ${u.name} ? Son téléphone ne pourra plus accéder au parc ni recevoir d'alertes.`)) {
+    return
+  }
+  try {
+    await revokeAdminUser(u.id, true)
+    showBanner(`🚫 Accès de ${u.name} révoqué.`)
+    await loadAdminDashboard()
+  } catch (err) {
+    showBanner(err.message, 'error')
+  }
+}
+
+const handleReactivateNewQr = async (u) => {
+  try {
+    const refreshed = await revokeAdminUser(u.id, false)
+    await loadAdminDashboard()
+    await showQrForUser(refreshed)
+    showBanner(`♻️ Nouveau QR Code généré pour ${u.name}.`)
+  } catch (err) {
+    showBanner(err.message, 'error')
+  }
+}
+
+const handleImportKanbinouTeam = async () => {
+  try {
+    const res = await importKanbinouTeamRequest()
+    showBanner(res.message || 'Équipe Kanbinou importée !')
+    await loadAdminDashboard()
+  } catch (err) {
+    showBanner(err.message, 'error')
+  }
+}
+
+const handleSyncToKanbinou = async () => {
+  try {
+    const res = await syncKanbinouResourcesRequest()
+    showBanner(res.message || 'Parc synchronisé vers Kanbinou !')
+  } catch (err) {
+    showBanner(err.message, 'error')
+  }
+}
+
+const handleImportExternalCatalog = async () => {
+  try {
+    const res = await importExternalCatalogRequest()
+    showBanner(res.message || 'Produits importés depuis le catalogue !')
+    await loadAdminDashboard()
+  } catch (err) {
+    showBanner(err.message, 'error')
+  }
+}
+
+const countDevicesForUser = (userId) =>
+  allDevices.value.filter(d => Number(d.assigned_user_id) === Number(userId)).length
+
+onMounted(() => {
+  if (authStore.defaultKanbinouUrl && !loginForm.value.kanbinouUrl) {
+    loginForm.value.kanbinouUrl = authStore.defaultKanbinouUrl
+  }
+  if (authStore.isAdmin) {
+    loadAdminDashboard()
+  }
+})
+</script>
+
+<template>
+  <div class="admin-container">
+    <div v-if="feedback.text" class="feedback-box" :class="feedback.type">
+      {{ feedback.text }}
+    </div>
+
+    <!-- ============================================================== -->
+    <!-- ÉCRAN 1 : CONNEXION ADMIN (1 SEULE FOIS -> SESSION PERMANENTE) -->
+    <!-- ============================================================== -->
+    <div v-if="!authStore.isAdmin" class="card login-card">
+      <h2>⚙️ Administration de l'organisation</h2>
+      <p class="muted-text">
+        Connectez-vous une seule fois : votre session restera enregistrée sur cet appareil.
+      </p>
+
+      <div class="login-tabs">
+        <button
+          type="button"
+          :class="{ selected: loginTab === 'kanbinou' }"
+          @click="loginTab = 'kanbinou'"
+        >
+          📌 Avec mon compte Kanbinou
+        </button>
+        <button
+          type="button"
+          :class="{ selected: loginTab === 'local' }"
+          @click="loginTab = 'local'"
+        >
+          🔑 Mot de passe Admin local
+        </button>
+      </div>
+
+      <form v-if="loginTab === 'kanbinou'" @submit.prevent="handleAdminLogin" class="login-form">
+        <div class="form-group" v-if="!authStore.defaultKanbinouUrl">
+          <label>Adresse de votre Kanbinou :</label>
+          <input
+            type="text"
+            v-model="loginForm.kanbinouUrl"
+            placeholder="Ex : https://app.kanbinou.fr ou http://localhost:3001"
+            required
+          />
+        </div>
+        <div class="form-group">
+          <label>Identifiant / Email Admin Kanbinou :</label>
+          <input type="text" v-model="loginForm.username" required />
+        </div>
+        <div class="form-group">
+          <label>Mot de passe Kanbinou :</label>
+          <input type="password" v-model="loginForm.password" required class="pwd-input" />
+        </div>
+        <div class="form-group">
+          <label>Code Agence (optionnel si multi-agences Cloud) :</label>
+          <input type="text" v-model="loginForm.agencyId" placeholder="Laisser vide si 1 seule agence" />
+        </div>
+        <button type="submit" class="action-btn primary" :disabled="isLoggingIn" style="width: 100%;">
+          {{ isLoggingIn ? 'Connexion à Kanbinou...' : 'Se connecter avec Kanbinou' }}
+        </button>
+      </form>
+
+      <form v-else @submit.prevent="handleAdminLogin" class="login-form">
+        <div class="form-group">
+          <label>Mot de passe Administrateur :</label>
+          <input
+            type="password"
+            v-model="loginForm.localPassword"
+            placeholder="Défini dans ADMIN_PASSWORD côté serveur"
+            required
+            class="pwd-input"
+          />
+        </div>
+        <button type="submit" class="action-btn primary" :disabled="isLoggingIn" style="width: 100%;">
+          {{ isLoggingIn ? 'Vérification...' : 'Déverrouiller l\'administration' }}
+        </button>
+      </form>
+
+      <p v-if="loginError" class="err-text">{{ loginError }}</p>
+    </div>
+
+    <!-- ============================================================== -->
+    <!-- ÉCRAN 2 : GESTION DE L'ÉQUIPE, SCOPES & PONT KANBINOU          -->
+    <!-- ============================================================== -->
+    <div v-else>
+      <div class="card admin-top-bar">
+        <div>
+          <strong>👤 Admin : {{ authStore.adminSession.adminName }}</strong>
+          <span class="source-pill">
+            {{ authStore.adminSession.authSource === 'kanbinou' ? '🔗 Lié à Kanbinou' : '🔑 Compte Local' }}
+          </span>
+        </div>
+        <div class="top-actions">
+          <button type="button" class="action-btn primary" @click="openCreateUser">
+            ➕ Nouvel accès collaborateur
+          </button>
+          <button
+            v-if="authStore.adminSession.authSource === 'kanbinou' || authStore.kanbinouConfiguredOnServer"
+            type="button"
+            class="action-btn"
+            @click="handleImportKanbinouTeam"
+            title="Créer automatiquement les profils pour les membres de votre agence Kanbinou"
+          >
+            📥 Importer équipe Kanbinou
+          </button>
+          <button
+            type="button"
+            class="action-btn"
+            @click="handleImportExternalCatalog"
+            title="Lire la base produits depuis votre logiciel métier ou Kanbinou"
+          >
+            📥 Lire produits (Logiciel / Kanbinou)
+          </button>
+          <button
+            v-if="authStore.adminSession.authSource === 'kanbinou' || authStore.kanbinouConfiguredOnServer"
+            type="button"
+            class="action-btn"
+            @click="handleSyncToKanbinou"
+            title="Envoyer les produits (Démo/Parc) dans le module Ressources de Kanbinou"
+          >
+            🔄 Synchro Parc → Kanbinou
+          </button>
+          <button type="button" class="btn-logout" @click="authStore.logoutAdmin">
+            Déconnexion Admin
+          </button>
+        </div>
+      </div>
+
+      <!-- Éditeur de Collaborateur & Scopes (UserA -> P1, P2) -->
+      <div v-if="showUserEditor" class="card editor-card">
+        <h3>{{ editingUserId ? '✏️ Modifier le périmètre (Scope)' : '➕ Créer un accès collaborateur' }}</h3>
+
+        <div class="form-row">
+          <div class="form-group" style="flex: 2;">
+            <label>Nom / Prénom du collaborateur :</label>
+            <input type="text" v-model="userForm.name" placeholder="Ex : Julien (Commercial Nord)" required />
+          </div>
+          <div class="form-group" style="flex: 1;">
+            <label>Rôle :</label>
+            <select v-model="userForm.role">
+              <option value="operator">Opérateur / Commercial (Scope ciblé)</option>
+              <option value="manager">Responsable (Voit tout + Escalades)</option>
+            </select>
+          </div>
+        </div>
+
+        <div v-if="userForm.role !== 'manager'" class="scopes-box">
+          <label style="margin-bottom: 0.5rem;">1. Catégories communes visibles (appareils non attribués nominativement) :</label>
+          <div class="pills-wrap">
+            <button
+              type="button"
+              :class="{ selected: userForm.seeAll }"
+              @click="userForm.seeAll = !userForm.seeAll"
+            >
+              🌐 Voir tout le parc
+            </button>
+            <button
+              v-for="cat in configStore.categories"
+              :key="cat.id"
+              type="button"
+              :disabled="userForm.seeAll"
+              :class="{ selected: !userForm.seeAll && userForm.categories.includes(cat.id) }"
+              @click="toggleCategoryScope(cat.id)"
+            >
+              {{ cat.icon }} {{ cat.id }}
+            </button>
+          </div>
+
+          <label style="margin-top: 1rem; margin-bottom: 0.4rem;">
+            2. Produits attribués nominativement à {{ userForm.name || 'cet utilisateur' }}
+            (recevra les alertes de maintien de charge pour ces produits) :
+          </label>
+          <input
+            type="text"
+            v-model="deviceFilterText"
+            placeholder="Filtrer les appareils (N° série, marque, Démo...)"
+            style="margin-bottom: 0.5rem;"
+          />
+          <div class="devices-checklist">
+            <div v-if="allDevices.length === 0" class="muted-text" style="padding: 0.5rem;">
+              Aucun appareil encore enregistré en base. Vous pourrez en affecter à tout moment.
+            </div>
+            <label
+              v-for="dev in filteredAssignableDevices"
+              :key="dev.serial_number"
+              class="device-check-row"
+            >
+              <input
+                type="checkbox"
+                :checked="userForm.assignedSerials.includes(dev.serial_number)"
+                @change="toggleAssignedSerial(dev.serial_number)"
+              />
+              <span>
+                <strong>{{ dev.serial_number }}</strong> — {{ dev.brand }} {{ dev.model || dev.type }}
+                <em class="cat-tag">({{ dev.category }})</em>
+                <em v-if="dev.assigned_user_name && Number(dev.assigned_user_id) !== Number(editingUserId)" class="other-owner">
+                  [Actuellement : {{ dev.assigned_user_name }}]
+                </em>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div style="display: flex; gap: 0.5rem; margin-top: 1rem;">
+          <button type="button" class="action-btn primary" @click="saveUser">
+            💾 Enregistrer
+          </button>
+          <button type="button" class="action-btn" @click="showUserEditor = false">
+            Annuler
+          </button>
+        </div>
+      </div>
+
+      <!-- Liste des Collaborateurs -->
+      <div class="card">
+        <h3 style="margin-bottom: 0.75rem;">👥 Accès Équipe & Badges QR ({{ users.length }})</h3>
+        <p class="muted-text" style="margin-bottom: 1rem;">
+          Montrez le QR Code à votre collaborateur une seule fois : son téléphone sera relié à votre organisation sans mot de passe.
+        </p>
+
+        <div v-if="isLoadingData" class="muted-text">Chargement...</div>
+        <div v-else-if="users.length === 0" class="muted-text">
+          Aucun collaborateur configuré. Cliquez sur « ➕ Nouvel accès collaborateur » pour générer un premier QR Code.
+        </div>
+
+        <div v-else class="users-list">
+          <div
+            v-for="u in users"
+            :key="u.id"
+            class="user-row"
+            :class="{ revoked: !u.active }"
+          >
+            <div class="user-meta">
+              <div class="user-title-line">
+                <strong>{{ u.name }}</strong>
+                <span class="role-badge">{{ u.role === 'manager' ? 'Responsable' : 'Équipe' }}</span>
+                <span v-if="!u.active" class="revoked-badge">🚫 Accès révoqué</span>
+                <span v-else class="code-badge">Code : {{ u.enrollCode }}</span>
+              </div>
+              <div class="user-scopes-line">
+                <span v-if="u.role === 'manager' || u.scopes?.seeAll">🌐 Accès complet au parc</span>
+                <span v-else>
+                  Catégories : <strong>{{ (u.scopes?.categories || []).join(', ') || 'Aucune' }}</strong>
+                  • Produits attitrés : <strong>{{ countDevicesForUser(u.id) }} appareil(s)</strong>
+                </span>
+              </div>
+            </div>
+
+            <div class="user-actions">
+              <button v-if="u.active" type="button" class="action-btn primary btn-compact" @click="showQrForUser(u)">
+                📱 QR Code
+              </button>
+              <button v-if="u.active" type="button" class="btn-compact" @click="openEditUser(u)">
+                ✏️ Scopes
+              </button>
+              <button v-if="u.active" type="button" class="btn-compact danger-btn" @click="handleRevoke(u)">
+                🚫 Révoquer
+              </button>
+              <button v-else type="button" class="btn-compact" @click="handleReactivateNewQr(u)">
+                ♻️ Réactiver (Nouveau QR)
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============================================================== -->
+    <!-- MODALE D'AFFICHAGE DU QR CODE COLLABORATEUR                    -->
+    <!-- ============================================================== -->
+    <div v-if="qrModalUser" class="qr-backdrop" @click.self="qrModalUser = null">
+      <div class="card qr-modal">
+        <h3>📱 Accès de {{ qrModalUser.name }}</h3>
+        <p class="muted-text">
+          Faites scanner ce QR Code avec l'appareil photo du téléphone du collaborateur (ou depuis l'application) :
+        </p>
+        <img v-if="qrDataUrl" :src="qrDataUrl" alt="QR Code d'enrôlement" class="qr-img" />
+        <div class="short-code-box">
+          <span>Ou code manuel :</span>
+          <strong>{{ qrModalUser.enrollCode }}</strong>
+        </div>
+        <div class="qr-modal-actions">
+          <button type="button" class="action-btn primary" @click="copyEnrollLink">
+            📋 Copier le lien direct
+          </button>
+          <button type="button" class="action-btn" @click="qrModalUser = null">
+            Fermer
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.admin-container { display: flex; flex-direction: column; gap: 1rem; }
+.muted-text { font-size: 0.875rem; color: var(--text-muted); }
+.err-text { color: var(--danger); font-size: 0.875rem; margin-top: 0.75rem; font-weight: 500; }
+.feedback-box {
+  padding: 0.75rem 1rem;
+  border-radius: var(--radius-md);
+  font-weight: 500;
+  font-size: 0.9rem;
+}
+.feedback-box.success { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
+.feedback-box.error { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
+
+.login-tabs { display: flex; gap: 0.5rem; margin: 1rem 0; }
+.login-tabs button { flex: 1; }
+.pwd-input {
+  width: 100%;
+  padding: 0.5rem;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  font-size: 1rem;
+}
+
+.admin-top-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 0;
+}
+.source-pill {
+  margin-left: 0.5rem;
+  font-size: 0.75rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  background: #e0f2fe;
+  color: #0369a1;
+  font-weight: 600;
+}
+.top-actions { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
+.btn-logout { font-size: 0.78rem; padding: 0.4rem 0.65rem; color: var(--danger); border-color: #fecaca; }
+
+.form-row { display: flex; gap: 0.75rem; flex-wrap: wrap; }
+.pills-wrap { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+.devices-checklist {
+  max-height: 210px;
+  overflow-y: auto;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: 0.5rem;
+  background: var(--bg-color);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.device-check-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+  cursor: pointer;
+  margin: 0;
+}
+.cat-tag { color: var(--text-muted); font-style: normal; font-size: 0.78rem; margin-left: 0.25rem; }
+.other-owner { color: #b45309; font-style: normal; font-size: 0.75rem; margin-left: 0.25rem; }
+
+.users-list { display: flex; flex-direction: column; gap: 0.65rem; }
+.user-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding: 0.85rem;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-color);
+}
+.user-row.revoked { opacity: 0.6; }
+.user-title-line { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
+.role-badge, .code-badge, .revoked-badge {
+  font-size: 0.72rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 4px;
+  font-weight: 600;
+}
+.role-badge { background: #e2e8f0; color: #334155; }
+.code-badge { background: #dbeafe; color: #1e40af; font-family: monospace; }
+.revoked-badge { background: #fee2e2; color: #991b1b; }
+.user-scopes-line { font-size: 0.8rem; color: var(--text-muted); margin-top: 0.2rem; }
+.user-actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+.btn-compact { padding: 0.35rem 0.65rem; font-size: 0.8rem; }
+.danger-btn { color: var(--danger); border-color: #fecaca; }
+
+.qr-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.65);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  z-index: 110;
+}
+.qr-modal { max-width: 380px; width: 100%; text-align: center; margin-bottom: 0; }
+.qr-img { width: 250px; height: 250px; margin: 0.75rem auto; display: block; border-radius: 8px; border: 1px solid var(--border-color); }
+.short-code-box {
+  background: var(--bg-color);
+  padding: 0.6rem;
+  border-radius: var(--radius-md);
+  margin-bottom: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+.short-code-box strong { font-size: 1.25rem; letter-spacing: 0.08em; color: var(--primary-color); }
+.qr-modal-actions { display: flex; gap: 0.5rem; justify-content: center; }
+</style>

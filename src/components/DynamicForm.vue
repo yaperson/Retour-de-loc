@@ -1,65 +1,94 @@
 <script setup>
 import { computed } from 'vue'
 import { useFormStore } from '../stores/form'
+import { useConfigStore } from '../stores/config'
 
 const store = useFormStore()
+const configStore = useConfigStore()
 
 const props = defineProps({
   mode: String
 })
 
-const savQuestions = computed(() => store.savQuestions || [])
-const generalQuestions = computed(() => store.generalQuestions || [])
-const etatElements = computed(() => store.etatElements?.[store.typeMateriel] || [])
+const savSet = computed(() => configStore.questionSets?.savReception || null)
+const showSavSet = computed(() =>
+  Boolean(savSet.value && (savSet.value.appliesToModes || []).includes(props.mode))
+)
+
+const generalSet = computed(() => configStore.questionSets?.general || null)
+const showGeneralSet = computed(() =>
+  Boolean(generalSet.value && (!generalSet.value.appliesToModes || generalSet.value.appliesToModes.includes(props.mode)))
+)
+const generalTitle = computed(() =>
+  generalSet.value?.titleByMode?.[props.mode] || generalSet.value?.title || 'Questions générales'
+)
+
+const etatElements = computed(() => store.currentEtatElements || [])
+const elementChoices = computed(() => configStore.elementChoices || [])
 
 const setGeneralAnswer = (index, value) => { store.generalAnswers[index] = value }
 const setSavAnswer = (index, value) => { store.savAnswers[index] = value }
 const setEtatAnswer = (index, value) => { store.etatAnswers[index] = value }
-
 </script>
 
 <template>
   <div class="dynamic-form" v-if="store.typeMateriel">
-    
-    <!-- SAV Mode : Questions à la réception -->
-    <div v-if="mode === 'sav'">
-      <h3 class="section-title">Questions à la réception du produit</h3>
-      <div v-for="(q, i) in savQuestions" :key="'sav'+i" class="question-block">
+    <!-- Questions spécifiques à la réception (ex: SAV) -->
+    <div v-if="showSavSet && savSet.questions?.length">
+      <h3 class="section-title">{{ savSet.title }}</h3>
+      <div v-for="(q, i) in savSet.questions" :key="'sav' + i" class="question-block">
         <p>{{ q }}</p>
         <div class="buttons-choices">
-          <button type="button" @click="setSavAnswer(i, 'Oui')" :class="{ 'selected validate': store.savAnswers[i] === 'Oui' }">Oui</button>
-          <button type="button" @click="setSavAnswer(i, 'Non')" :class="{ 'selected error': store.savAnswers[i] === 'Non' }">Non</button>
+          <button
+            v-for="choice in savSet.choices"
+            :key="choice.value"
+            type="button"
+            @click="setSavAnswer(i, choice.value)"
+            :class="{ ['selected ' + (choice.style || 'validate')]: store.savAnswers[i] === choice.value }"
+          >
+            {{ choice.value }}
+          </button>
         </div>
       </div>
     </div>
 
-    <!-- Etat des éléments -->
+    <!-- État des éléments selon le type de matériel configuré -->
     <div v-if="etatElements.length > 0">
       <h3 class="section-title">État des éléments</h3>
-      <div v-for="(el, i) in etatElements" :key="'etat'+i" class="question-block">
+      <div v-for="(el, i) in etatElements" :key="'etat' + i" class="question-block">
         <p>{{ el }}</p>
         <div class="buttons-choices">
-          <button type="button" @click="setEtatAnswer(i, 'Bon (RAS)')" :class="{ 'selected validate': store.etatAnswers[i] === 'Bon (RAS)' }">Bon (RAS)</button>
-          <button type="button" @click="setEtatAnswer(i, 'Moyen (Entretien)')" :class="{ 'selected warning': store.etatAnswers[i] === 'Moyen (Entretien)' }">Moyen (Entretien)</button>
-          <button type="button" @click="setEtatAnswer(i, 'Mauvais (HS)')" :class="{ 'selected error': store.etatAnswers[i] === 'Mauvais (HS)' }">Mauvais (HS)</button>
+          <button
+            v-for="choice in elementChoices"
+            :key="choice.value"
+            type="button"
+            @click="setEtatAnswer(i, choice.value)"
+            :class="{ ['selected ' + (choice.style || 'validate')]: store.etatAnswers[i] === choice.value }"
+          >
+            {{ choice.value }}
+          </button>
         </div>
       </div>
     </div>
 
-    <!-- Questions Générales (Post Entretien ou Standard) -->
-    <div>
-      <h3 class="section-title" v-if="mode === 'sav'">Questions générales post entretien</h3>
-      <h3 class="section-title" v-else>Questions générales</h3>
-      
-      <div v-for="(q, i) in generalQuestions" :key="'gen'+i" class="question-block">
+    <!-- Questions Générales -->
+    <div v-if="showGeneralSet && generalSet.questions?.length">
+      <h3 class="section-title">{{ generalTitle }}</h3>
+      <div v-for="(q, i) in generalSet.questions" :key="'gen' + i" class="question-block">
         <p>{{ q }}</p>
         <div class="buttons-choices">
-          <button type="button" @click="setGeneralAnswer(i, 'Oui')" :class="{ 'selected validate': store.generalAnswers[i] === 'Oui' }">Oui</button>
-          <button type="button" @click="setGeneralAnswer(i, 'Non')" :class="{ 'selected error': store.generalAnswers[i] === 'Non' }">Non</button>
+          <button
+            v-for="choice in generalSet.choices"
+            :key="choice.value"
+            type="button"
+            @click="setGeneralAnswer(i, choice.value)"
+            :class="{ ['selected ' + (choice.style || 'validate')]: store.generalAnswers[i] === choice.value }"
+          >
+            {{ choice.value }}
+          </button>
         </div>
       </div>
     </div>
-
   </div>
 </template>
 
