@@ -4,13 +4,17 @@ import QRCode from 'qrcode'
 import { useAuthStore } from '../stores/auth'
 import { useConfigStore } from '../stores/config'
 import {
-  API_BASE,
+  DEFAULT_API_BASE,
+  getApiBase,
+  directBrowserKanbinouLogin,
+  directBrowserKanbinouSelectAgency,
   fetchAdminUsers,
   createAdminUser,
   updateAdminUser,
   revokeAdminUser,
   fetchDevices,
   importKanbinouTeamRequest,
+  fetchKanbinouResourcesPayload,
   syncKanbinouResourcesRequest,
   importExternalCatalogRequest
 } from '../utils/api'
@@ -21,12 +25,17 @@ const configStore = useConfigStore()
 // Connexion Admin (1 seule fois -> session permanente !)
 const loginTab = ref(authStore.kanbinouConfiguredOnServer ? 'kanbinou' : 'local')
 const loginForm = ref({
-  kanbinouUrl: authStore.defaultKanbinouUrl || '',
+  kanbinouUrl: authStore.defaultKanbinouUrl || 'https://app.kanbinou.fr',
   username: '',
   password: '',
   agencyId: '',
   localPassword: ''
 })
+const pendingAgencies = ref([])
+const pendingSelectionToken = ref('')
+const pendingKanbinouBaseUrl = ref('')
+const selectedAgencyChoice = ref('')
+
 const loginError = ref('')
 const isLoggingIn = ref(false)
 
@@ -36,7 +45,7 @@ const allDevices = ref([])
 const isLoadingData = ref(false)
 const feedback = ref({ type: '', text: '' })
 
-// Création / Édition d'un collaborateur & ses scopes (ex: UserA -> P1, P2)
+// Création / Édition d'un collaborateur & ses scopes
 const showUserEditor = ref(false)
 const editingUserId = ref(null)
 const deviceFilterText = ref('')
@@ -58,18 +67,96 @@ const showBanner = (text, type = 'success') => {
   setTimeout(() => { feedback.value = { text: '', type: '' } }, 4500)
 }
 
+const finishBrowserKanbinouSession = async (baseUrl, token, userObj) => {
+  if (userObj?.role !== 'admin') {
+    throw new Error("Ce compte Kanbinou n'a pas le rôle Administrateur sur cette agence.")
+  }
+  await authStore.loginAdmin(
+    {
+      mode: 'kanbinou_token',
+      kanbinouUrl: baseUrl,
+      kanbinouJwt: token,
+      user: userObj
+    },
+    { url: baseUrl, jwt: token }
+  )
+  pendingAgencies.value = []
+  pendingSelectionToken.value = ''
+  await loadAdminDashboard()
+}
+
+const handleConfirmAgencySelection = async () => {
+  if (!selectedAgencyChoice.value) return
+  loginError.value = ''
+  isLoggingIn.value = true
+  try {
+    const sel = await directBrowserKanbinouSelectAgency({
+      baseUrl: pendingKanbinouBaseUrl.value,
+      selectionToken: pendingSelectionToken.value,
+      agencyId: selectedAgencyChoice.value
+    })
+    await finishBrowserKanbinouSession(pendingKanbinouBaseUrl.value, sel.token, sel.user)
+  } catch (err) {
+    loginError.value = err.message
+  } finally {
+    isLoggingIn.value = false
+  }
+}
+
 const handleAdminLogin = async () => {
   loginError.value = ''
   isLoggingIn.value = true
   try {
     if (loginTab.value === 'kanbinou') {
-      await authStore.loginAdmin({
-        mode: 'kanbinou',
-        kanbinouUrl: loginForm.value.kanbinouUrl,
-        username: loginForm.value.username,
-        password: loginForm.value.password,
-        agencyId: loginForm.value.agencyId
-      })
+      // 1. Priorité : Connexion directe Navigateur -> Kanbinou (évite tout blocage WAF/TigerProtect entre serveurs !)
+      try {
+        const { baseUrl, data } = await directBrowserKanbinouLogin({
+          kanbinouUrl: loginForm.value.kanbinouUrl,
+          username: loginForm.value.username,
+          password: loginForm.value.password,
+          agencyId: loginForm.value.agencyId
+        })
+
+        // Si le compte gère plusieurs agences sur Kanbinou Cloud -> afficher le sélecteur d'agence
+        if (data.requiresAgencySelection && Array.isArray(data.agencies) && data.agencies.length > 0) {
+          const adminAgencies = data.agencies.filter(a => a.role === 'admin')
+          const list = adminAgencies.length > 0 ? adminAgencies : data.agencies
+          if (list.length === 1) {
+            const sel = await directBrowserKanbinouSelectAgency({
+              baseUrl,
+              selectionToken: data.selectionToken,
+              agencyId: list[0].id
+            })
+            await finishBrowserKanbinouSession(baseUrl, sel.token, sel.user)
+            return
+          }
+          pendingKanbinouBaseUrl.value = baseUrl
+          pendingSelectionToken.value = data.selectionToken
+          pendingAgencies.value = list
+          selectedAgencyChoice.value = list[0].id
+          return
+        }
+
+        if (data.token && data.user) {
+          await finishBrowserKanbinouSession(baseUrl, data.token, data.user)
+          return
+        }
+      } catch (browserErr) {
+        // Si c'est une erreur d'identifiants explicite de Kanbinou, on l'affiche directement
+        const msg = browserErr.message || ''
+        const isCorsOrNetwork = msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('Load failed') || msg.includes('contacter directement')
+        if (!isCorsOrNetwork) {
+          throw browserErr
+        }
+        // Sinon (CORS strict personnalisé), bascule automatique via le serveur Backend !
+        await authStore.loginAdmin({
+          mode: 'kanbinou',
+          kanbinouUrl: loginForm.value.kanbinouUrl,
+          username: loginForm.value.username,
+          password: loginForm.value.password,
+          agencyId: loginForm.value.agencyId
+        })
+      }
     } else {
       await authStore.loginAdmin({
         mode: 'local',
@@ -191,22 +278,28 @@ const showQrForUser = async (u) => {
   const baseUrl = window.location.origin + window.location.pathname
   const url = new URL(baseUrl)
   url.searchParams.set('enroll', u.deviceToken)
-  // Embarque l'URL de l'API si différente de l'origine pour connecter automatiquement à l'entreprise
-  if (API_BASE && !API_BASE.includes('localhost')) {
-    url.searchParams.set('api', API_BASE)
+
+  // N'ajoute &api=... QUE si cette instance utilise une API différente de l'API par défaut :
+  // Garde le QR Code 2x plus aéré et ultra-facile à lire par n'importe quelle caméra !
+  const currentApi = getApiBase()
+  const defApi = DEFAULT_API_BASE.replace(/\/+$/, '')
+  if (currentApi && currentApi !== defApi && !currentApi.includes('localhost')) {
+    url.searchParams.set('api', currentApi)
   }
+
   qrEnrollLink.value = url.toString()
   qrDataUrl.value = await QRCode.toDataURL(qrEnrollLink.value, {
-    width: 280,
-    margin: 2,
-    color: { dark: '#0f172a', light: '#ffffff' }
+    width: 300,
+    margin: 3,
+    errorCorrectionLevel: 'L',
+    color: { dark: '#000000', light: '#ffffff' }
   })
 }
 
 const copyEnrollLink = async () => {
   try {
     await navigator.clipboard.writeText(qrEnrollLink.value)
-    showBanner('📋 Lien d\'accès copié dans le presse-papiers !')
+    showBanner("📋 Lien d'accès copié dans le presse-papiers !")
   } catch {}
 }
 
@@ -234,8 +327,33 @@ const handleReactivateNewQr = async (u) => {
   }
 }
 
+const getBrowserKanbinouCreds = () => {
+  const url = authStore.browserKanbinouAuth?.url || authStore.adminSession?.kanbinouUrl || ''
+  const jwt = authStore.browserKanbinouAuth?.jwt || ''
+  return { url: url.replace(/\/+$/, ''), jwt }
+}
+
 const handleImportKanbinouTeam = async () => {
   try {
+    // Si le navigateur détient le jeton Kanbinou, lecture directe depuis le navigateur (contourne tout WAF serveur)
+    const { url, jwt } = getBrowserKanbinouCreds()
+    if (url && jwt) {
+      try {
+        const kRes = await fetch(`${url}/api/admin/users`, {
+          headers: { Authorization: `Bearer ${jwt}` }
+        })
+        if (kRes.ok) {
+          const kUsers = await kRes.json()
+          if (Array.isArray(kUsers)) {
+            const res = await importKanbinouTeamRequest(kUsers)
+            showBanner(res.message || 'Équipe Kanbinou importée !')
+            await loadAdminDashboard()
+            return
+          }
+        }
+      } catch {}
+    }
+
     const res = await importKanbinouTeamRequest()
     showBanner(res.message || 'Équipe Kanbinou importée !')
     await loadAdminDashboard()
@@ -246,6 +364,29 @@ const handleImportKanbinouTeam = async () => {
 
 const handleSyncToKanbinou = async () => {
   try {
+    const { url, jwt } = getBrowserKanbinouCreds()
+    if (url && jwt) {
+      try {
+        const payload = await fetchKanbinouResourcesPayload()
+        if (payload.length === 0) {
+          showBanner('Aucun appareil en base à synchroniser pour le moment.', 'error')
+          return
+        }
+        const kRes = await fetch(`${url}/api/resources`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${jwt}`
+          },
+          body: JSON.stringify(payload)
+        })
+        if (kRes.ok) {
+          showBanner(`✅ ${payload.length} équipement(s) synchronisé(s) vers le module Ressources de Kanbinou !`)
+          return
+        }
+      } catch {}
+    }
+
     const res = await syncKanbinouResourcesRequest()
     showBanner(res.message || 'Parc synchronisé vers Kanbinou !')
   } catch (err) {
@@ -255,6 +396,24 @@ const handleSyncToKanbinou = async () => {
 
 const handleImportExternalCatalog = async () => {
   try {
+    const { url, jwt } = getBrowserKanbinouCreds()
+    if (url && jwt) {
+      try {
+        const kRes = await fetch(`${url}/api/resources`, {
+          headers: { Authorization: `Bearer ${jwt}` }
+        })
+        if (kRes.ok) {
+          const kResources = await kRes.json()
+          if (Array.isArray(kResources) && kResources.length > 0) {
+            const res = await importExternalCatalogRequest(kResources)
+            showBanner(res.message || 'Produits importés depuis Kanbinou !')
+            await loadAdminDashboard()
+            return
+          }
+        }
+      } catch {}
+    }
+
     const res = await importExternalCatalogRequest()
     showBanner(res.message || 'Produits importés depuis le catalogue !')
     await loadAdminDashboard()
@@ -267,7 +426,7 @@ const countDevicesForUser = (userId) =>
   allDevices.value.filter(d => Number(d.assigned_user_id) === Number(userId)).length
 
 onMounted(() => {
-  if (authStore.defaultKanbinouUrl && !loginForm.value.kanbinouUrl) {
+  if (authStore.defaultKanbinouUrl) {
     loginForm.value.kanbinouUrl = authStore.defaultKanbinouUrl
   }
   if (authStore.isAdmin) {
@@ -295,40 +454,60 @@ onMounted(() => {
         <button
           type="button"
           :class="{ selected: loginTab === 'kanbinou' }"
-          @click="loginTab = 'kanbinou'"
+          @click="loginTab = 'kanbinou'; pendingAgencies = []"
         >
           📌 Avec mon compte Kanbinou
         </button>
         <button
           type="button"
           :class="{ selected: loginTab === 'local' }"
-          @click="loginTab = 'local'"
+          @click="loginTab = 'local'; pendingAgencies = []"
         >
           🔑 Mot de passe Admin local
         </button>
       </div>
 
-      <form v-if="loginTab === 'kanbinou'" @submit.prevent="handleAdminLogin" class="login-form">
-        <div class="form-group" v-if="!authStore.defaultKanbinouUrl">
-          <label>Adresse de votre Kanbinou :</label>
+      <!-- Sélecteur d'agence si le compte Kanbinou possède plusieurs espaces -->
+      <div v-if="loginTab === 'kanbinou' && pendingAgencies.length > 0" class="login-form">
+        <div class="form-group">
+          <label>Choisissez l'espace entreprise Kanbinou à relier :</label>
+          <select v-model="selectedAgencyChoice">
+            <option v-for="ag in pendingAgencies" :key="ag.id" :value="ag.id">
+              {{ ag.name }} ({{ ag.slug || ag.id }})
+            </option>
+          </select>
+        </div>
+        <div style="display: flex; gap: 0.5rem;">
+          <button type="button" class="action-btn primary" :disabled="isLoggingIn" style="flex: 1;" @click="handleConfirmAgencySelection">
+            {{ isLoggingIn ? 'Validation...' : 'Valider cet espace' }}
+          </button>
+          <button type="button" class="action-btn" @click="pendingAgencies = []">
+            Retour
+          </button>
+        </div>
+      </div>
+
+      <form v-else-if="loginTab === 'kanbinou'" @submit.prevent="handleAdminLogin" class="login-form">
+        <div class="form-group">
+          <label>Adresse de votre application Kanbinou :</label>
           <input
             type="text"
             v-model="loginForm.kanbinouUrl"
-            placeholder="Ex : https://app.kanbinou.fr ou http://localhost:3001"
+            placeholder="Ex : https://app.kanbinou.fr"
             required
           />
         </div>
         <div class="form-group">
-          <label>Identifiant / Email Admin Kanbinou :</label>
-          <input type="text" v-model="loginForm.username" required />
+          <label>Identifiant ou E-mail Admin Kanbinou :</label>
+          <input type="text" v-model="loginForm.username" placeholder="E-mail du compte ou identifiant admin" required />
         </div>
         <div class="form-group">
           <label>Mot de passe Kanbinou :</label>
           <input type="password" v-model="loginForm.password" required class="pwd-input" />
         </div>
         <div class="form-group">
-          <label>Code Agence (optionnel si multi-agences Cloud) :</label>
-          <input type="text" v-model="loginForm.agencyId" placeholder="Laisser vide si 1 seule agence" />
+          <label>Slug / Code Agence (uniquement si identifiant local hors e-mail sur Cloud multi-agences) :</label>
+          <input type="text" v-model="loginForm.agencyId" placeholder="Laisser vide si vous utilisez votre e-mail" />
         </div>
         <button type="submit" class="action-btn primary" :disabled="isLoggingIn" style="width: 100%;">
           {{ isLoggingIn ? 'Connexion à Kanbinou...' : 'Se connecter avec Kanbinou' }}
@@ -347,7 +526,7 @@ onMounted(() => {
           />
         </div>
         <button type="submit" class="action-btn primary" :disabled="isLoggingIn" style="width: 100%;">
-          {{ isLoggingIn ? 'Vérification...' : 'Déverrouiller l\'administration' }}
+          {{ isLoggingIn ? 'Vérification...' : "Déverrouiller l'administration" }}
         </button>
       </form>
 
@@ -401,7 +580,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- Éditeur de Collaborateur & Scopes (UserA -> P1, P2) -->
+      <!-- Éditeur de Collaborateur & Scopes -->
       <div v-if="showUserEditor" class="card editor-card">
         <h3>{{ editingUserId ? '✏️ Modifier le périmètre (Scope)' : '➕ Créer un accès collaborateur' }}</h3>
 
@@ -547,11 +726,11 @@ onMounted(() => {
       <div class="card qr-modal">
         <h3>📱 Accès de {{ qrModalUser.name }}</h3>
         <p class="muted-text">
-          Faites scanner ce QR Code avec l'appareil photo du téléphone du collaborateur (ou depuis l'application) :
+          Scannez ce QR Code avec l'appareil photo du smartphone ou via le bouton « 📱 QR Équipe » :
         </p>
         <img v-if="qrDataUrl" :src="qrDataUrl" alt="QR Code d'enrôlement" class="qr-img" />
         <div class="short-code-box">
-          <span>Ou code manuel :</span>
+          <span>Ou code court manuel :</span>
           <strong>{{ qrModalUser.enrollCode }}</strong>
         </div>
         <div class="qr-modal-actions">
@@ -673,7 +852,7 @@ onMounted(() => {
   z-index: 110;
 }
 .qr-modal { max-width: 380px; width: 100%; text-align: center; margin-bottom: 0; }
-.qr-img { width: 250px; height: 250px; margin: 0.75rem auto; display: block; border-radius: 8px; border: 1px solid var(--border-color); }
+.qr-img { width: 270px; height: 270px; margin: 0.75rem auto; display: block; border-radius: 8px; border: 1px solid var(--border-color); background: #fff; }
 .short-code-box {
   background: var(--bg-color);
   padding: 0.6rem;

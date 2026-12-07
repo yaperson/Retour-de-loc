@@ -14,7 +14,7 @@ const successUser = ref(null)
 
 const handleEnroll = async (codeOrUrl) => {
   if (!codeOrUrl || !String(codeOrUrl).trim()) {
-    errorMsg.value = 'Veuillez scanner le QR Code ou saisir votre code d\'accès.'
+    errorMsg.value = "Veuillez scanner le QR Code ou saisir votre code d'accès."
     return
   }
   isLoading.value = true
@@ -24,7 +24,7 @@ const handleEnroll = async (codeOrUrl) => {
     successUser.value = user
     emit('enrolled', user)
   } catch (err) {
-    errorMsg.value = err.message || 'Code d\'accès invalide ou révoqué.'
+    errorMsg.value = err.message || "Code d'accès invalide ou révoqué."
   } finally {
     isLoading.value = false
   }
@@ -63,17 +63,21 @@ const enableAlertsAndClose = async () => {
 
       <div v-else>
         <p class="modal-subtitle">
-          Flashez le <strong>QR Code d'accès</strong> affiché par votre administrateur (ou saisissez le code court à 9 caractères).
-          Une seule fois suffit !
+          Pointez la caméra vers le <strong>QR Code d'accès</strong> affiché par votre administrateur, ou saisissez le code court ci-dessous :
         </p>
 
-        <BarcodeScanner @scanned="handleEnroll" />
+        <!-- Mode QR carré dédié avec ouverture directe du flux caméra -->
+        <BarcodeScanner
+          :qr-mode="true"
+          :auto-start-live="true"
+          @scanned="handleEnroll"
+        />
 
         <div class="code-row">
           <input
             type="text"
             v-model="manualCode"
-            placeholder="Ex : ACC-7K9M4P"
+            placeholder="Ou code manuel : ACC-7K9M4P"
             @keyup.enter="handleEnroll(manualCode)"
             style="text-transform: uppercase; font-weight: 600; letter-spacing: 0.05em;"
           />
@@ -83,7 +87,7 @@ const enableAlertsAndClose = async () => {
             :disabled="isLoading || !manualCode.trim()"
             @click="handleEnroll(manualCode)"
           >
-            {{ isLoading ? 'Vérification...' : 'Relier' }}
+            {{ isLoading ? 'Connexion...' : 'Valider' }}
           </button>
         </div>
 
@@ -120,7 +124,7 @@ const enableAlertsAndClose = async () => {
 .modal-header h2 { font-size: 1.15rem; margin: 0; }
 .close-btn { border: none; background: transparent; font-size: 1rem; padding: 0.25rem 0.5rem; }
 .modal-subtitle { font-size: 0.875rem; color: var(--text-muted); margin-bottom: 1rem; }
-.code-row { display: flex; gap: 0.5rem; margin-top: 1.25rem; }
+.code-row { display: flex; gap: 0.5rem; margin-top: 1.1rem; }
 .code-row input { flex: 1; }
 .error-msg { color: var(--danger); font-size: 0.85rem; margin-top: 0.75rem; font-weight: 500; }
 .enrolled-success { text-align: center; padding: 1rem 0; }
