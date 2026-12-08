@@ -93,6 +93,17 @@ export async function enrollDeviceAccess(codeOrToken, customApiBase = null) {
   return data
 }
 
+export async function consumeKanbinouPairingOnServer({ kanbinouUrl, pairingToken, agencyKeyId }) {
+  const res = await fetch(`${getApiBase()}/api/auth/kanbinou-pair`, {
+    method: 'POST',
+    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ kanbinouUrl, pairingToken, agencyKeyId })
+  })
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.error || "Impossible de valider ce QR Code Kanbinou")
+  return data
+}
+
 export async function fetchCurrentUserSession() {
   const res = await fetch(`${getApiBase()}/api/auth/me`, {
     headers: getAuthHeaders()

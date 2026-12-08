@@ -63,7 +63,7 @@ const enableAlertsAndClose = async () => {
 
       <div v-else>
         <p class="modal-subtitle">
-          Pointez la caméra vers le <strong>QR Code d'accès</strong> affiché par votre administrateur, ou saisissez le code court ci-dessous :
+          Scannez le <strong>QR Code d'appairage Kanbinou</strong> (menu Synchronisation → <em>Afficher le QR Code</em>) ou le QR Code fourni par votre responsable :
         </p>
 
         <!-- Mode QR carré dédié avec ouverture directe du flux caméra -->
@@ -77,9 +77,8 @@ const enableAlertsAndClose = async () => {
           <input
             type="text"
             v-model="manualCode"
-            placeholder="Ou code manuel : ACC-7K9M4P"
+            placeholder="Coller le lien Kanbinou ou code ACC-..."
             @keyup.enter="handleEnroll(manualCode)"
-            style="text-transform: uppercase; font-weight: 600; letter-spacing: 0.05em;"
           />
           <button
             type="button"

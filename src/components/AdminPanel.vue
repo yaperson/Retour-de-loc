@@ -25,6 +25,7 @@ const configStore = useConfigStore()
 // Connexion Admin (1 seule fois -> session permanente !)
 const loginTab = ref(authStore.kanbinouConfiguredOnServer ? 'kanbinou' : 'local')
 const loginForm = ref({
+  kanbinouInviteLink: '',
   kanbinouUrl: authStore.defaultKanbinouUrl || 'https://app.kanbinou.fr',
   username: '',
   password: '',
@@ -96,6 +97,24 @@ const handleConfirmAgencySelection = async () => {
       agencyId: selectedAgencyChoice.value
     })
     await finishBrowserKanbinouSession(pendingKanbinouBaseUrl.value, sel.token, sel.user)
+  } catch (err) {
+    loginError.value = err.message
+  } finally {
+    isLoggingIn.value = false
+  }
+}
+
+const handleKanbinouInvitePasteLogin = async () => {
+  if (!loginForm.value.kanbinouInviteLink.trim()) return
+  loginError.value = ''
+  isLoggingIn.value = true
+  try {
+    await authStore.enrollFromInput(loginForm.value.kanbinouInviteLink.trim())
+    if (!authStore.isAdmin) {
+      loginError.value = "Ce lien Kanbinou appartient à un collaborateur (non Admin). Votre appareil est bien relié en tant qu'opérateur, mais utilisez le QR/lien d'un Administrateur Kanbinou pour ouvrir l'administration."
+      return
+    }
+    await loadAdminDashboard()
   } catch (err) {
     loginError.value = err.message
   } finally {
@@ -487,32 +506,61 @@ onMounted(() => {
         </div>
       </div>
 
-      <form v-else-if="loginTab === 'kanbinou'" @submit.prevent="handleAdminLogin" class="login-form">
-        <div class="form-group">
-          <label>Adresse de votre application Kanbinou :</label>
-          <input
-            type="text"
-            v-model="loginForm.kanbinouUrl"
-            placeholder="Ex : https://app.kanbinou.fr"
-            required
-          />
+      <div v-else-if="loginTab === 'kanbinou'">
+        <!-- MÉTHODE EXPRESS RECOMMANDÉE : Coller le lien d'appairage Kanbinou (0 mot de passe, 0 CORS !) -->
+        <div class="fast-pair-box">
+          <strong>⚡ Connexion instantanée en 1 clic depuis Kanbinou (Recommandé)</strong>
+          <p class="muted-text" style="margin: 0.3rem 0 0.6rem;">
+            Dans Kanbinou, ouvrez <strong>Synchronisation / Compte → Afficher le QR Code → 📋 Copier</strong>, puis collez le lien ici :
+          </p>
+          <div style="display: flex; gap: 0.5rem;">
+            <input
+              type="text"
+              v-model="loginForm.kanbinouInviteLink"
+              placeholder="Collez ici le lien https://.../#kbn_invite=..."
+              @keyup.enter="handleKanbinouInvitePasteLogin"
+              style="flex: 1;"
+            />
+            <button
+              type="button"
+              class="action-btn primary"
+              :disabled="isLoggingIn || !loginForm.kanbinouInviteLink.trim()"
+              @click="handleKanbinouInvitePasteLogin"
+            >
+              {{ isLoggingIn ? '...' : 'Relier' }}
+            </button>
+          </div>
         </div>
-        <div class="form-group">
-          <label>Identifiant ou E-mail Admin Kanbinou :</label>
-          <input type="text" v-model="loginForm.username" placeholder="E-mail du compte ou identifiant admin" required />
-        </div>
-        <div class="form-group">
-          <label>Mot de passe Kanbinou :</label>
-          <input type="password" v-model="loginForm.password" required class="pwd-input" />
-        </div>
-        <div class="form-group">
-          <label>Slug / Code Agence (uniquement si identifiant local hors e-mail sur Cloud multi-agences) :</label>
-          <input type="text" v-model="loginForm.agencyId" placeholder="Laisser vide si vous utilisez votre e-mail" />
-        </div>
-        <button type="submit" class="action-btn primary" :disabled="isLoggingIn" style="width: 100%;">
-          {{ isLoggingIn ? 'Connexion à Kanbinou...' : 'Se connecter avec Kanbinou' }}
-        </button>
-      </form>
+
+        <div class="divider-or"><span>ou avec vos identifiants Kanbinou</span></div>
+
+        <form @submit.prevent="handleAdminLogin" class="login-form">
+          <div class="form-group">
+            <label>Adresse de votre application Kanbinou :</label>
+            <input
+              type="text"
+              v-model="loginForm.kanbinouUrl"
+              placeholder="Ex : https://app.kanbinou.fr"
+              required
+            />
+          </div>
+          <div class="form-group">
+            <label>Identifiant ou E-mail Admin Kanbinou :</label>
+            <input type="text" v-model="loginForm.username" placeholder="E-mail du compte ou identifiant admin" required />
+          </div>
+          <div class="form-group">
+            <label>Mot de passe Kanbinou :</label>
+            <input type="password" v-model="loginForm.password" required class="pwd-input" />
+          </div>
+          <div class="form-group">
+            <label>Slug / Code Agence (uniquement si identifiant local hors e-mail sur Cloud multi-agences) :</label>
+            <input type="text" v-model="loginForm.agencyId" placeholder="Laisser vide si vous utilisez votre e-mail" />
+          </div>
+          <button type="submit" class="action-btn" :disabled="isLoggingIn" style="width: 100%;">
+            {{ isLoggingIn ? 'Connexion à Kanbinou...' : 'Se connecter par identifiant' }}
+          </button>
+        </form>
+      </div>
 
       <form v-else @submit.prevent="handleAdminLogin" class="login-form">
         <div class="form-group">
@@ -761,6 +809,20 @@ onMounted(() => {
 
 .login-tabs { display: flex; gap: 0.5rem; margin: 1rem 0; }
 .login-tabs button { flex: 1; }
+.fast-pair-box {
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  border-radius: var(--radius-md);
+  padding: 0.9rem;
+  margin-bottom: 1rem;
+}
+.divider-or {
+  text-align: center;
+  margin: 0.85rem 0;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  position: relative;
+}
 .pwd-input {
   width: 100%;
   padding: 0.5rem;
