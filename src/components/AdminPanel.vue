@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import localforage from 'localforage'
 import QRCode from 'qrcode'
 import { useAuthStore } from '../stores/auth'
 import { useConfigStore } from '../stores/config'
@@ -43,8 +44,11 @@ const isLoggingIn = ref(false)
 // Données Admin
 const users = ref([])
 const allDevices = ref([])
+const adminDeviceSearch = ref('')
 const isLoadingData = ref(false)
+const isImportingProducts = ref(false)
 const feedback = ref({ type: '', text: '' })
+let feedbackTimer = null
 
 // Création / Édition d'un collaborateur & ses scopes
 const showUserEditor = ref(false)
@@ -64,8 +68,24 @@ const qrDataUrl = ref('')
 const qrEnrollLink = ref('')
 
 const showBanner = (text, type = 'success') => {
+  if (feedbackTimer) clearTimeout(feedbackTimer)
   feedback.value = { text, type }
-  setTimeout(() => { feedback.value = { text: '', type: '' } }, 4500)
+  feedbackTimer = setTimeout(() => {
+    feedback.value = { text: '', type: '' }
+  }, type === 'error' ? 10000 : 6500)
+}
+
+const showAutoImportBannerIfPresent = () => {
+  const ai = authStore.lastAutoImport
+  if (!ai) return
+  if (ai.productsTotal > 0) {
+    showBanner(
+      `✅ Connecté à Kanbinou : ${ai.productsTotal} produit(s) synchronisés dans votre Parc (${ai.productsImported} nouveau(x)) !`,
+      'success'
+    )
+  } else if (ai.productsNote) {
+    showBanner(`ℹ️ Connecté à Kanbinou — ${ai.productsNote}`, 'error')
+  }
 }
 
 const finishBrowserKanbinouSession = async (baseUrl, token, userObj) => {
@@ -115,6 +135,7 @@ const handleKanbinouInvitePasteLogin = async () => {
       return
     }
     await loadAdminDashboard()
+    showAutoImportBannerIfPresent()
   } catch (err) {
     loginError.value = err.message
   } finally {
@@ -183,6 +204,7 @@ const handleAdminLogin = async () => {
       })
     }
     await loadAdminDashboard()
+    showAutoImportBannerIfPresent()
   } catch (err) {
     loginError.value = err.message
   } finally {
@@ -414,6 +436,8 @@ const handleSyncToKanbinou = async () => {
 }
 
 const handleImportExternalCatalog = async () => {
+  if (isImportingProducts.value) return
+  isImportingProducts.value = true
   try {
     const { url, jwt } = getBrowserKanbinouCreds()
     if (url && jwt) {
@@ -423,8 +447,9 @@ const handleImportExternalCatalog = async () => {
         })
         if (kRes.ok) {
           const kResources = await kRes.json()
-          if (Array.isArray(kResources) && kResources.length > 0) {
+          if (Array.isArray(kResources)) {
             const res = await importExternalCatalogRequest(kResources)
+            await localforage.removeItem('devices_list_cache_v2').catch(() => {})
             showBanner(res.message || 'Produits importés depuis Kanbinou !')
             await loadAdminDashboard()
             return
@@ -434,12 +459,27 @@ const handleImportExternalCatalog = async () => {
     }
 
     const res = await importExternalCatalogRequest()
+    await localforage.removeItem('devices_list_cache_v2').catch(() => {})
     showBanner(res.message || 'Produits importés depuis le catalogue !')
     await loadAdminDashboard()
   } catch (err) {
     showBanner(err.message, 'error')
+  } finally {
+    isImportingProducts.value = false
   }
 }
+
+const filteredAdminDevices = computed(() => {
+  const q = adminDeviceSearch.value.trim().toLowerCase()
+  if (!q) return allDevices.value
+  return allDevices.value.filter(d =>
+    (d.serial_number || '').toLowerCase().includes(q) ||
+    (d.brand || '').toLowerCase().includes(q) ||
+    (d.model || '').toLowerCase().includes(q) ||
+    (d.category || '').toLowerCase().includes(q) ||
+    (d.assigned_user_name || '').toLowerCase().includes(q)
+  )
+})
 
 const countDevicesForUser = (userId) =>
   allDevices.value.filter(d => Number(d.assigned_user_id) === Number(userId)).length
@@ -608,10 +648,11 @@ onMounted(() => {
           <button
             type="button"
             class="action-btn"
+            :disabled="isImportingProducts"
             @click="handleImportExternalCatalog"
-            title="Lire la base produits depuis votre logiciel métier ou Kanbinou"
+            title="Lire la base produits depuis votre logiciel métier ou le module Parc de Kanbinou"
           >
-            📥 Lire produits (Logiciel / Kanbinou)
+            {{ isImportingProducts ? '⏳ Lecture Kanbinou...' : '📥 Lire produits (Logiciel / Kanbinou)' }}
           </button>
           <button
             v-if="authStore.adminSession.authSource === 'kanbinou' || authStore.kanbinouConfiguredOnServer"
@@ -765,6 +806,56 @@ onMounted(() => {
           </div>
         </div>
       </div>
+
+      <!-- Aperçu direct des Produits importés / suivis dans le Parc -->
+      <div class="card">
+        <div class="devices-preview-header">
+          <div>
+            <h3 style="margin: 0 0 0.25rem;">📦 Parc Matériel suivi ({{ allDevices.length }} produit{{ allDevices.length > 1 ? 's' : '' }})</h3>
+            <p class="muted-text" style="margin: 0;">
+              Produits synchronisés depuis le module <strong>🦼 Parc : Produits</strong> de Kanbinou ou ajoutés via le scanner.
+            </p>
+          </div>
+          <button
+            type="button"
+            class="action-btn btn-compact"
+            :disabled="isImportingProducts"
+            @click="handleImportExternalCatalog"
+          >
+            {{ isImportingProducts ? '⏳ Synchronisation...' : '📥 Importer / Actualiser depuis Kanbinou' }}
+          </button>
+        </div>
+
+        <input
+          v-if="allDevices.length > 4"
+          type="text"
+          v-model="adminDeviceSearch"
+          placeholder="Rechercher un produit (N° série, nom, catégorie, responsable...)"
+          style="margin: 0.75rem 0 0.5rem;"
+        />
+
+        <div v-if="isLoadingData" class="muted-text" style="margin-top: 0.75rem;">Chargement du parc...</div>
+        <div v-else-if="allDevices.length === 0" class="empty-catalog-hint">
+          Aucun produit dans le parc pour l'instant. Ajoutez vos équipements dans le bouton <strong>🦼 Parc</strong> de Kanbinou puis cliquez sur <strong>« 📥 Importer / Actualiser depuis Kanbinou »</strong> (ou scannez un produit dans l'onglet <em>Maintien de charge</em>).
+        </div>
+        <div v-else class="admin-devices-list">
+          <div
+            v-for="dev in filteredAdminDevices"
+            :key="dev.serial_number"
+            class="admin-device-item"
+          >
+            <div>
+              <strong>{{ dev.brand ? `${dev.brand} ` : '' }}{{ dev.model || dev.type }}</strong>
+              <span class="code-badge" style="margin-left: 0.4rem;">{{ dev.serial_number }}</span>
+              <span class="role-badge" style="margin-left: 0.35rem;">{{ dev.category }}</span>
+            </div>
+            <div class="muted-text" style="font-size: 0.78rem;">
+              <span v-if="dev.assigned_user_name">👤 {{ dev.assigned_user_name }}</span>
+              <span v-else>Équipe ({{ dev.category }})</span>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- ============================================================== -->
@@ -902,6 +993,43 @@ onMounted(() => {
 .user-actions { display: flex; gap: 0.4rem; flex-wrap: wrap; }
 .btn-compact { padding: 0.35rem 0.65rem; font-size: 0.8rem; }
 .danger-btn { color: var(--danger); border-color: #fecaca; }
+
+.devices-preview-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+.empty-catalog-hint {
+  margin-top: 0.85rem;
+  padding: 0.85rem;
+  background: var(--bg-color);
+  border: 1px dashed var(--border-color);
+  border-radius: var(--radius-md);
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+.admin-devices-list {
+  margin-top: 0.75rem;
+  max-height: 280px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.admin-device-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-color);
+  font-size: 0.86rem;
+}
 
 .qr-backdrop {
   position: fixed;

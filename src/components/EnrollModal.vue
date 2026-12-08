@@ -51,6 +51,17 @@ const enableAlertsAndClose = async () => {
           Cet appareil est maintenant relié de façon <strong>permanente</strong> à votre profil.
           Vous n'aurez plus jamais besoin de vous reconnecter.
         </p>
+        <div v-if="authStore.lastAutoImport" class="auto-import-summary">
+          <p v-if="authStore.lastAutoImport.productsTotal > 0" class="import-ok">
+            📦 <strong>{{ authStore.lastAutoImport.productsTotal }} produit(s)</strong> synchronisés depuis votre Parc Kanbinou
+            <span v-if="authStore.lastAutoImport.productsImported > 0">
+              ({{ authStore.lastAutoImport.productsImported }} nouveau(x))
+            </span> !
+          </p>
+          <p v-else-if="authStore.lastAutoImport.productsNote" class="import-note">
+            ℹ️ {{ authStore.lastAutoImport.productsNote }}
+          </p>
+        </div>
         <div class="success-actions">
           <button type="button" class="action-btn primary" @click="enableAlertsAndClose">
             🔔 Activer mes alertes de charge & Continuer
@@ -129,5 +140,24 @@ const enableAlertsAndClose = async () => {
 .enrolled-success { text-align: center; padding: 1rem 0; }
 .big-check { font-size: 2.5rem; margin-bottom: 0.5rem; }
 .enrolled-success p { color: var(--text-muted); font-size: 0.9rem; margin: 0.5rem 0 1.25rem; }
+.auto-import-summary { margin-bottom: 1rem; text-align: left; }
+.auto-import-summary .import-ok {
+  background: #dcfce7;
+  color: #166534;
+  border: 1px solid #86efac;
+  padding: 0.6rem 0.8rem;
+  border-radius: var(--radius-md);
+  margin: 0;
+  font-size: 0.85rem;
+}
+.auto-import-summary .import-note {
+  background: #fef9c3;
+  color: #854d0e;
+  border: 1px solid #fde047;
+  padding: 0.6rem 0.8rem;
+  border-radius: var(--radius-md);
+  margin: 0;
+  font-size: 0.82rem;
+}
 .success-actions { display: flex; flex-direction: column; gap: 0.5rem; }
 </style>
