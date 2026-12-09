@@ -265,33 +265,13 @@ export async function importKanbinouTeamRequest(browserUsersList = null) {
   return data
 }
 
-export async function fetchKanbinouResourcesPayload() {
-  const res = await fetch(`${getApiBase()}/api/admin/kanbinou/resources-payload`, {
-    headers: getAuthHeaders()
-  })
-  const data = await res.json()
-  if (!res.ok) throw new Error(data.error || 'Erreur préparation parc')
-  return data.payload || []
-}
-
-export async function syncKanbinouResourcesRequest() {
-  const res = await fetch(`${getApiBase()}/api/admin/kanbinou/sync-devices`, {
+export async function unbindKanbinouBridgeRequest() {
+  const res = await fetch(`${getApiBase()}/api/admin/kanbinou/unbind`, {
     method: 'POST',
     headers: getAuthHeaders()
   })
   const data = await res.json()
-  if (!res.ok) throw new Error(data.error || 'Impossible de synchroniser avec Kanbinou')
-  return data
-}
-
-export async function importExternalCatalogRequest(browserResourcesList = null) {
-  const res = await fetch(`${getApiBase()}/api/admin/import-catalog`, {
-    method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(browserResourcesList ? { resources: browserResourcesList } : {})
-  })
-  const data = await res.json()
-  if (!res.ok) throw new Error(data.error || 'Impossible de lire le catalogue produits')
+  if (!res.ok) throw new Error(data.error || 'Impossible de réinitialiser la liaison')
   return data
 }
 
@@ -344,6 +324,16 @@ export async function updateDevice(serialNumber, patch) {
   const data = await res.json()
   if (!res.ok) throw new Error(data.error || 'Erreur lors de la mise à jour')
   return data.device
+}
+
+export async function deleteDevice(serialNumber) {
+  const res = await fetch(`${getApiBase()}/api/devices/${encodeURIComponent(serialNumber.trim())}`, {
+    method: 'DELETE',
+    headers: getAuthHeaders()
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || 'Erreur lors de la suppression')
+  return data
 }
 
 export async function chargeDevice(serialNumber, operator = 'Opérateur', notes = '') {

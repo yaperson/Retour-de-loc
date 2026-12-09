@@ -14,10 +14,9 @@ import {
   updateAdminUser,
   revokeAdminUser,
   fetchDevices,
+  deleteDevice,
   importKanbinouTeamRequest,
-  fetchKanbinouResourcesPayload,
-  syncKanbinouResourcesRequest,
-  importExternalCatalogRequest
+  unbindKanbinouBridgeRequest
 } from '../utils/api'
 
 const authStore = useAuthStore()
@@ -46,7 +45,6 @@ const users = ref([])
 const allDevices = ref([])
 const adminDeviceSearch = ref('')
 const isLoadingData = ref(false)
-const isImportingProducts = ref(false)
 const feedback = ref({ type: '', text: '' })
 let feedbackTimer = null
 
@@ -73,19 +71,6 @@ const showBanner = (text, type = 'success') => {
   feedbackTimer = setTimeout(() => {
     feedback.value = { text: '', type: '' }
   }, type === 'error' ? 10000 : 6500)
-}
-
-const showAutoImportBannerIfPresent = () => {
-  const ai = authStore.lastAutoImport
-  if (!ai) return
-  if (ai.productsTotal > 0) {
-    showBanner(
-      `✅ Connecté à Kanbinou : ${ai.productsTotal} produit(s) synchronisés dans votre Parc (${ai.productsImported} nouveau(x)) !`,
-      'success'
-    )
-  } else if (ai.productsNote) {
-    showBanner(`ℹ️ Connecté à Kanbinou — ${ai.productsNote}`, 'error')
-  }
 }
 
 const finishBrowserKanbinouSession = async (baseUrl, token, userObj) => {
@@ -135,7 +120,6 @@ const handleKanbinouInvitePasteLogin = async () => {
       return
     }
     await loadAdminDashboard()
-    showAutoImportBannerIfPresent()
   } catch (err) {
     loginError.value = err.message
   } finally {
@@ -204,7 +188,6 @@ const handleAdminLogin = async () => {
       })
     }
     await loadAdminDashboard()
-    showAutoImportBannerIfPresent()
   } catch (err) {
     loginError.value = err.message
   } finally {
@@ -403,69 +386,32 @@ const handleImportKanbinouTeam = async () => {
   }
 }
 
-const handleSyncToKanbinou = async () => {
+const handleResetKanbinouBinding = async () => {
+  if (!confirm("Réinitialiser la liaison avec l'agence Kanbinou actuelle pour scanner un nouveau QR Code Kanbinou ?")) {
+    return
+  }
   try {
-    const { url, jwt } = getBrowserKanbinouCreds()
-    if (url && jwt) {
-      try {
-        const payload = await fetchKanbinouResourcesPayload()
-        if (payload.length === 0) {
-          showBanner('Aucun appareil en base à synchroniser pour le moment.', 'error')
-          return
-        }
-        const kRes = await fetch(`${url}/api/resources`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${jwt}`
-          },
-          body: JSON.stringify(payload)
-        })
-        if (kRes.ok) {
-          showBanner(`✅ ${payload.length} équipement(s) synchronisé(s) vers le module Ressources de Kanbinou !`)
-          return
-        }
-      } catch {}
-    }
-
-    const res = await syncKanbinouResourcesRequest()
-    showBanner(res.message || 'Parc synchronisé vers Kanbinou !')
+    const res = await unbindKanbinouBridgeRequest()
+    showBanner(res.message || 'Liaison Kanbinou réinitialisée.')
+    await authStore.logoutAdmin()
   } catch (err) {
     showBanner(err.message, 'error')
   }
 }
 
-const handleImportExternalCatalog = async () => {
-  if (isImportingProducts.value) return
-  isImportingProducts.value = true
+const handleDeleteAdminDevice = async (dev) => {
+  const sn = dev.serial_number
+  const label = `${dev.brand || ''} ${dev.model || dev.type}`.trim()
+  if (!confirm(`Supprimer définitivement « ${label} (${sn}) » du parc suivi ?`)) {
+    return
+  }
   try {
-    const { url, jwt } = getBrowserKanbinouCreds()
-    if (url && jwt) {
-      try {
-        const kRes = await fetch(`${url}/api/resources`, {
-          headers: { Authorization: `Bearer ${jwt}` }
-        })
-        if (kRes.ok) {
-          const kResources = await kRes.json()
-          if (Array.isArray(kResources)) {
-            const res = await importExternalCatalogRequest(kResources)
-            await localforage.removeItem('devices_list_cache_v2').catch(() => {})
-            showBanner(res.message || 'Produits importés depuis Kanbinou !')
-            await loadAdminDashboard()
-            return
-          }
-        }
-      } catch {}
-    }
-
-    const res = await importExternalCatalogRequest()
+    await deleteDevice(sn)
+    allDevices.value = allDevices.value.filter(d => d.serial_number !== sn)
     await localforage.removeItem('devices_list_cache_v2').catch(() => {})
-    showBanner(res.message || 'Produits importés depuis le catalogue !')
-    await loadAdminDashboard()
+    showBanner(`🗑️ Appareil ${sn} supprimé définitivement.`)
   } catch (err) {
     showBanner(err.message, 'error')
-  } finally {
-    isImportingProducts.value = false
   }
 }
 
@@ -646,22 +592,13 @@ onMounted(() => {
             📥 Importer équipe Kanbinou
           </button>
           <button
-            type="button"
-            class="action-btn"
-            :disabled="isImportingProducts"
-            @click="handleImportExternalCatalog"
-            title="Lire la base produits depuis votre logiciel métier ou le module Parc de Kanbinou"
-          >
-            {{ isImportingProducts ? '⏳ Lecture Kanbinou...' : '📥 Lire produits (Logiciel / Kanbinou)' }}
-          </button>
-          <button
             v-if="authStore.adminSession.authSource === 'kanbinou' || authStore.kanbinouConfiguredOnServer"
             type="button"
             class="action-btn"
-            @click="handleSyncToKanbinou"
-            title="Envoyer les produits (Démo/Parc) dans le module Ressources de Kanbinou"
+            @click="handleResetKanbinouBinding"
+            title="Dissocier l'agence Kanbinou actuelle pour en lier une autre"
           >
-            🔄 Synchro Parc → Kanbinou
+            🔄 Changer liaison Kanbinou
           </button>
           <button type="button" class="btn-logout" @click="authStore.logoutAdmin">
             Déconnexion Admin
@@ -807,36 +744,28 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- Aperçu direct des Produits importés / suivis dans le Parc -->
+      <!-- Gestion directe du Parc Matériel suivi (Maintien de charge) -->
       <div class="card">
         <div class="devices-preview-header">
           <div>
-            <h3 style="margin: 0 0 0.25rem;">📦 Parc Matériel suivi ({{ allDevices.length }} produit{{ allDevices.length > 1 ? 's' : '' }})</h3>
+            <h3 style="margin: 0 0 0.25rem;">📦 Parc Matériel suivi ({{ allDevices.length }} appareil{{ allDevices.length > 1 ? 's' : '' }})</h3>
             <p class="muted-text" style="margin: 0;">
-              Produits synchronisés depuis le module <strong>🦼 Parc : Produits</strong> de Kanbinou ou ajoutés via le scanner.
+              Appareils enregistrés par scan code-barres dans l'onglet <strong>⚡ Maintien de charge</strong>. Vous pouvez supprimer ici tout appareil réformé ou créé par erreur.
             </p>
           </div>
-          <button
-            type="button"
-            class="action-btn btn-compact"
-            :disabled="isImportingProducts"
-            @click="handleImportExternalCatalog"
-          >
-            {{ isImportingProducts ? '⏳ Synchronisation...' : '📥 Importer / Actualiser depuis Kanbinou' }}
-          </button>
         </div>
 
         <input
           v-if="allDevices.length > 4"
           type="text"
           v-model="adminDeviceSearch"
-          placeholder="Rechercher un produit (N° série, nom, catégorie, responsable...)"
+          placeholder="Rechercher un appareil (N° série, marque, modèle, catégorie, responsable...)"
           style="margin: 0.75rem 0 0.5rem;"
         />
 
         <div v-if="isLoadingData" class="muted-text" style="margin-top: 0.75rem;">Chargement du parc...</div>
         <div v-else-if="allDevices.length === 0" class="empty-catalog-hint">
-          Aucun produit dans le parc pour l'instant. Ajoutez vos équipements dans le bouton <strong>🦼 Parc</strong> de Kanbinou puis cliquez sur <strong>« 📥 Importer / Actualiser depuis Kanbinou »</strong> (ou scannez un produit dans l'onglet <em>Maintien de charge</em>).
+          Aucun appareil enregistré pour le moment. Scannez un équipement dans l'onglet <strong>⚡ Maintien de charge</strong> pour l'ajouter au suivi batterie.
         </div>
         <div v-else class="admin-devices-list">
           <div
@@ -849,9 +778,19 @@ onMounted(() => {
               <span class="code-badge" style="margin-left: 0.4rem;">{{ dev.serial_number }}</span>
               <span class="role-badge" style="margin-left: 0.35rem;">{{ dev.category }}</span>
             </div>
-            <div class="muted-text" style="font-size: 0.78rem;">
-              <span v-if="dev.assigned_user_name">👤 {{ dev.assigned_user_name }}</span>
-              <span v-else>Équipe ({{ dev.category }})</span>
+            <div style="display: flex; align-items: center; gap: 0.6rem;">
+              <span class="muted-text" style="font-size: 0.78rem;">
+                <template v-if="dev.assigned_user_name">👤 {{ dev.assigned_user_name }}</template>
+                <template v-else>Équipe ({{ dev.category }})</template>
+              </span>
+              <button
+                type="button"
+                class="btn-compact danger-btn"
+                title="Supprimer définitivement cet appareil du suivi"
+                @click="handleDeleteAdminDevice(dev)"
+              >
+                🗑️ Supprimer
+              </button>
             </div>
           </div>
         </div>
@@ -1029,6 +968,51 @@ onMounted(() => {
   border-radius: var(--radius-md);
   background: var(--bg-color);
   font-size: 0.86rem;
+}
+
+.kanbinou-inspect-box {
+  margin-top: 0.85rem;
+  padding: 0.85rem;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: var(--radius-md);
+  font-size: 0.82rem;
+}
+.inspect-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.65rem;
+}
+.inspect-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.75rem;
+}
+.inspect-col h4 {
+  margin: 0 0 0.35rem;
+  font-size: 0.82rem;
+  color: #0f172a;
+}
+.inspect-list {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  color: #334155;
+}
+.inspect-pre {
+  margin: 0.5rem 0 0;
+  padding: 0.6rem;
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  overflow-x: auto;
+  max-height: 220px;
 }
 
 .qr-backdrop {

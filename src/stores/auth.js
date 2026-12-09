@@ -72,7 +72,6 @@ export const useAuthStore = defineStore('auth', () => {
   const defaultKanbinouUrl = ref('')
   const kanbinouConfiguredOnServer = ref(false)
   const browserKanbinouAuth = ref({ url: '', jwt: '' })
-  const lastAutoImport = ref(null)
 
   const isEnrolled = computed(() => Boolean(currentUser.value?.id))
   const isAdmin = computed(() => Boolean(adminSession.value?.adminName))
@@ -218,8 +217,6 @@ export const useAuthStore = defineStore('auth', () => {
       }
       hasTeamConfigured.value = true
       kanbinouConfiguredOnServer.value = true
-      lastAutoImport.value = pairRes.autoImport || null
-      await localforage.removeItem('devices_list_cache_v2').catch(() => {})
       syncPushSubscriptionIfGranted().catch(() => {})
       return pairRes.user
     }
@@ -260,10 +257,8 @@ export const useAuthStore = defineStore('auth', () => {
   async function loginAdmin(credentials, extraKanbinou = null) {
     const res = await adminLoginRequest(credentials)
     await persistAdminLocally(res.session, res.adminToken, extraKanbinou)
-    if (res.autoImport) {
+    if (res.session?.authSource === 'kanbinou') {
       kanbinouConfiguredOnServer.value = true
-      lastAutoImport.value = res.autoImport
-      await localforage.removeItem('devices_list_cache_v2').catch(() => {})
     }
     syncPushSubscriptionIfGranted().catch(() => {})
     return res.session
@@ -284,7 +279,6 @@ export const useAuthStore = defineStore('auth', () => {
     defaultKanbinouUrl,
     kanbinouConfiguredOnServer,
     browserKanbinouAuth,
-    lastAutoImport,
     isEnrolled,
     isAdmin,
     operatorDisplayName,

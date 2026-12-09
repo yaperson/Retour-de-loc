@@ -51,17 +51,6 @@ const enableAlertsAndClose = async () => {
           Cet appareil est maintenant relié de façon <strong>permanente</strong> à votre profil.
           Vous n'aurez plus jamais besoin de vous reconnecter.
         </p>
-        <div v-if="authStore.lastAutoImport" class="auto-import-summary">
-          <p v-if="authStore.lastAutoImport.productsTotal > 0" class="import-ok">
-            📦 <strong>{{ authStore.lastAutoImport.productsTotal }} produit(s)</strong> synchronisés depuis votre Parc Kanbinou
-            <span v-if="authStore.lastAutoImport.productsImported > 0">
-              ({{ authStore.lastAutoImport.productsImported }} nouveau(x))
-            </span> !
-          </p>
-          <p v-else-if="authStore.lastAutoImport.productsNote" class="import-note">
-            ℹ️ {{ authStore.lastAutoImport.productsNote }}
-          </p>
-        </div>
         <div class="success-actions">
           <button type="button" class="action-btn primary" @click="enableAlertsAndClose">
             🔔 Activer mes alertes de charge & Continuer

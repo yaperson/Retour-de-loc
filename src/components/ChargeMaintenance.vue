@@ -6,6 +6,7 @@ import {
   fetchDevices,
   fetchDeviceBySerial,
   createDevice,
+  deleteDevice,
   chargeDevice,
   sendTestPush,
   triggerChargeCheck,
@@ -219,6 +220,31 @@ const resetScan = () => {
   currentDevice.value = null
   isNewDevice.value = false
   searchError.value = ''
+}
+
+const canDeleteDevices = computed(() =>
+  authStore.isAdmin || authStore.currentUser?.role === 'manager' || !authStore.hasTeamConfigured
+)
+
+const handleDeleteCurrentDevice = async () => {
+  if (!currentDevice.value) return
+  const sn = currentDevice.value.serial_number
+  const label = `${currentDevice.value.brand || ''} ${currentDevice.value.model || currentDevice.value.type}`.trim()
+  if (!confirm(`Supprimer définitivement l'appareil « ${label} (${sn}) » du suivi batterie ?\n(Ses éventuels rapports PDF archivés resteront conservés.)`)) {
+    return
+  }
+  isSubmitting.value = true
+  try {
+    await deleteDevice(sn)
+    devicesList.value = devicesList.value.filter(d => d.serial_number !== sn)
+    await localforage.setItem(DEVICES_CACHE_KEY, JSON.parse(JSON.stringify(devicesList.value))).catch(() => {})
+    resetScan()
+    showFeedback(`🗑️ Appareil ${sn} supprimé du suivi.`, 'success')
+  } catch (err) {
+    showFeedback(`❌ ${err.message}`, 'error')
+  } finally {
+    isSubmitting.value = false
+  }
 }
 
 // ==========================================
@@ -582,9 +608,21 @@ onBeforeUnmount(() => {
           </ul>
         </div>
 
-        <button type="button" class="btn-back" @click="resetScan">
-          🔄 Scanner un autre appareil
-        </button>
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 1rem;">
+          <button type="button" class="btn-back" style="flex: 1; margin-top: 0;" @click="resetScan">
+            🔄 Scanner un autre appareil
+          </button>
+          <button
+            v-if="canDeleteDevices"
+            type="button"
+            class="btn-back btn-delete-device"
+            style="margin-top: 0;"
+            :disabled="isSubmitting"
+            @click="handleDeleteCurrentDevice"
+          >
+            🗑️ Supprimer du suivi
+          </button>
+        </div>
       </div>
 
       <!-- CAS B : NOUVEL APPAREIL NON TROUVÉ EN BASE (PREMIER SCAN) -->
@@ -1137,4 +1175,10 @@ onBeforeUnmount(() => {
   padding: 0.4rem;
 }
 .btn-fast-charge:hover { background: #d1fae5; }
+.btn-delete-device {
+  color: #b91c1c;
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+.btn-delete-device:hover { background: #fee2e2; }
 </style>
